@@ -2516,7 +2516,7 @@ async function startWishCleanup(){
     if(answer === null) return;
     confirmText = answer.trim();
   }
-  const n = (wishPlan.candidates || []).length;
+  const n = wishPlan.candidate_count ?? (wishPlan.candidates || []).length;
   if(!confirm(`위시에서 ${n}개를 지울까요?\n이 작업은 되돌릴 수 없습니다(다시 위시에 담아야 합니다).`)) return;
   $("btnWishConfirm").disabled = true;
   wishSince = 0; $("wishLog").textContent = "";

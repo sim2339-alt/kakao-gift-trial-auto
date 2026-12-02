@@ -2546,7 +2546,8 @@ def wish_cleanup_plan(wish_items, notion_rows, live_items=None,
     if risk:
         summary += f" · ⚠️ 전체의 {round(len(candidates) * 100 / total)}% 라 한 번 더 확인이 필요합니다"
     return {"ok": True, "wish_count": total, "notion_rows": len(rows), "live_count": len(live),
-            "candidates": candidates, "kept": kept, "skipped": skipped,
+            "candidates": candidates, "candidate_count": len(candidates),
+            "kept": kept, "skipped": skipped,
             "token": wish_plan_token(candidates), "risk": risk, "summary": summary}
 
 

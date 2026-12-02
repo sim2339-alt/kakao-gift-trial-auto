@@ -2920,6 +2920,8 @@ def test_wish_cleanup():
     plan = main.wish_cleanup_plan(wish, rows, live)
     cand_ids = sorted(c["productId"] for c in plan["candidates"])
     check("위시 계획: 노션에 없는 품목만 삭제 후보", plan["ok"] is True and cand_ids == [77, 78], str(cand_ids))
+    check("위시 계획: 전체 후보 수를 따로 알려 준다(화면 목록은 줄여 보낸다)",
+          plan["candidate_count"] == 2, str(plan.get("candidate_count")))
     check("위시 계획: 노션(상품 ID)에 있으면 보존",
           any(k["productId"] == 11 and "노션" in k["reason"] for k in plan["kept"]), str(plan["kept"][:2]))
     check("위시 계획: 노션(상품명)에 있으면 보존",
