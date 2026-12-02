@@ -19,10 +19,12 @@ import contextlib
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from datetime import datetime
@@ -31,7 +33,7 @@ from pathlib import Path
 
 import main
 
-APP_VERSION = "2.8"
+APP_VERSION = "2.9"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 LOG_MAX = 4000          # 로그 창에 보관할 최대 줄 수
@@ -75,6 +77,48 @@ def reset_state():
                       "finished_at": None, "summary": None, "proc": None,
                       "login": None, "login_checked_at": None, "columns": None,
                       "columns_error": None, "auto_column": None})
+    reset_wish()
+
+
+# ---------------------------------------------------------------------------
+# 0-C. 위시 정리(발표 완료) 상태 — 신청 작업 로그와 섮이지 않게 따로 둔다
+#   phase: idle | running · lines: 위시 정리 화면에 흐르는 로그
+#   plan: 마지막 미리보기/삭제 계획 · token: 확정 전 미리보기 지문 · result: 마지막 결과
+# ---------------------------------------------------------------------------
+WISH_LOG_MAX = 600
+WISH = {"lock": threading.Lock(), "phase": "idle", "lines": [], "total": 0,
+        "plan": None, "token": None, "result": None, "started_at": None, "finished_at": None}
+
+
+def reset_wish():
+    with WISH["lock"]:
+        WISH.update({"phase": "idle", "lines": [], "total": 0, "plan": None, "token": None,
+                     "result": None, "started_at": None, "finished_at": None})
+
+
+def wish_add_line(text: str):
+    text = (text or "").rstrip()
+    if not text:
+        return
+    with WISH["lock"]:
+        WISH["lines"].append(text)
+        if len(WISH["lines"]) > WISH_LOG_MAX:
+            del WISH["lines"][: len(WISH["lines"]) - WISH_LOG_MAX]
+
+
+def wish_status(since: int = 0) -> dict:
+    with WISH["lock"]:
+        lines = list(WISH["lines"])
+        plan = WISH["plan"]
+        if isinstance(plan, dict):
+            # 화면은 요약·후보 목록만 쓰므로 너무 길게 돌려주지 않는다(1.2초마다 다시 읽는다).
+            plan = {**plan, "candidates": list(plan.get("candidates") or [])[:300],
+                    "kept": list(plan.get("kept") or [])[:50],
+                    "skipped": list(plan.get("skipped") or [])[:50]}
+        return {"lines": lines[max(0, int(since)):], "total": len(lines),
+                "running": WISH["phase"] == "running", "phase": WISH["phase"],
+                "plan": plan, "result": WISH["result"],
+                "started_at": WISH["started_at"], "finished_at": WISH["finished_at"]}
 
 
 def add_line(line: str):
@@ -183,6 +227,107 @@ def normalize_login_id(login_id) -> str:
     """고른 로그인 아이디를 정리한다(줄바꿈·제어문자 제거, 120자 제한)."""
     text = "".join(ch for ch in str(login_id or "") if ch.isprintable()).strip()
     return text[:120]
+
+
+def _account_line_map(text: str) -> list:
+    """메모장 줄 → [{'index': 줄번호, 'label', 'account'}] (주석·빈 줄 제외).
+
+    parse_accounts 와 달리 중복을 합치지 않는다 — 수정·삭제할 줄을 정확히 찾기 위해서다.
+    """
+    out = []
+    for index, raw in enumerate(str(text or "").splitlines()):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        label, account = "", line
+        if "|" in line:
+            left, right = line.split("|", 1)
+            label, account = left.strip(), right.strip()
+        if account:
+            out.append({"index": index, "label": label, "account": account})
+    return out
+
+
+def _validate_account(label, account) -> tuple:
+    """추가·수정 입력 정리 → ({"label", "account"}, 오류문자열)."""
+    account = normalize_login_id(account)
+    label = "".join(ch for ch in str(label or "") if ch.isprintable()).strip()[:40]
+    if not account:
+        return None, "카카오 아이디를 입력해 주세요."
+    if "|" in account:
+        return None, "아이디에는 '|' 를 쓸 수 없습니다."
+    return {"label": label, "account": account}, None
+
+
+def _account_write(lines: list, action: str, **extra) -> dict:
+    """줄 목록을 메모장에 저장하고 화면이 쓸 결과를 돌려준다."""
+    text = "\n".join(lines).rstrip("\n")
+    out = save_accounts(text + "\n" if text else "")
+    out.update({"action": action, **extra})
+    return out
+
+
+def add_account(label, account) -> dict:
+    """아이디 하나 추가 → accounts.txt 저장."""
+    data, err = _validate_account(label, account)
+    if err:
+        return {"ok": False, "error": err}
+    res = read_accounts()
+    if not res.get("ok"):
+        return res
+    known = {a["account"].lower() for a in res.get("accounts") or []}
+    if data["account"].lower() in known:
+        return {"ok": False, "error": "이미 목록에 있는 아이디입니다. 그 항목을 [수정]해 주세요."}
+    lines = (res.get("text") or "").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines.append(f"{data['label']} | {data['account']}" if data["label"] else data["account"])
+    return _account_write(lines, "add", account=data["account"])
+
+
+def update_account(original, label, account) -> dict:
+    """기존 아이디 항목 하나를 고친다(줄 순서·다른 줄·주석은 그대로)."""
+    original = normalize_login_id(original)
+    if not original:
+        return {"ok": False, "error": "수정할 아이디를 고르지 않았습니다."}
+    data, err = _validate_account(label, account)
+    if err:
+        return {"ok": False, "error": err}
+    res = read_accounts()
+    if not res.get("ok"):
+        return res
+    text = res.get("text") or ""
+    rows = _account_line_map(text)
+    target = next((r for r in rows if r["account"].lower() == original.lower()), None)
+    if target is None:
+        return {"ok": False, "error": "목록에서 그 아이디를 찾지 못했습니다. [↻ 메모장 불러오기]로 새로 읽은 뒤 다시 시도해 주세요."}
+    if data["account"].lower() != original.lower() and any(
+            r["account"].lower() == data["account"].lower() for r in rows):
+        return {"ok": False, "error": "바꾸려는 아이디가 이미 목록에 있습니다."}
+    lines = text.splitlines()
+    if not (0 <= target["index"] < len(lines)):
+        return {"ok": False, "error": "메모장 줄을 읽지 못했습니다. [↻ 메모장 불러오기]로 다시 시도해 주세요."}
+    lines[target["index"]] = f"{data['label']} | {data['account']}" if data["label"] else data["account"]
+    return _account_write(lines, "update", account=data["account"], original=target["account"])
+
+
+def delete_account(account) -> dict:
+    """아이디 항목 하나를 목록에서 지운다(카카오 계정 자체는 건드리지 않는다)."""
+    account = normalize_login_id(account)
+    if not account:
+        return {"ok": False, "error": "지울 아이디를 고르지 않았습니다."}
+    res = read_accounts()
+    if not res.get("ok"):
+        return res
+    text = res.get("text") or ""
+    rows = _account_line_map(text)
+    target = next((r for r in rows if r["account"].lower() == account.lower()), None)
+    if target is None:
+        return {"ok": False, "error": "목록에서 그 아이디를 찾지 못했습니다. [↻ 메모장 불러오기]로 새로 읽은 뒤 다시 시도해 주세요."}
+    lines = text.splitlines()
+    if 0 <= target["index"] < len(lines):
+        del lines[target["index"]]
+    return _account_write(lines, "delete", account=target["account"])
 
 
 def log_payload(since: int = 0) -> dict:
@@ -734,6 +879,229 @@ def logout_kakao() -> dict:
             "error": None if res.get("ok") else res.get("detail")}
 
 
+# ---------------------------------------------------------------------------
+# 3-B. 위시 정리(발표 완료) — 내 브라우저 세션으로 위시 목록을 읽어 노션 차집합만 지운다
+#   ① 미리보기: 위시 읽기 → 노션 행·모집 중 목록과 대조 → 삭제 후보만 표시(지우지 않음)
+#   ② 삭제: 미리보기 지문(token)이 그대로일 때만, 확인 문구를 받은 경우에만 삭제
+#   · 로그인 세션이 없거나 노션 조회가 실패·소수건이면 멈춘다(전량 삭제 사고 방지).
+# ---------------------------------------------------------------------------
+@contextlib.contextmanager
+def _open_wish_browser():
+    """저장된 카카오 세션으로 헤드리스 브라우저를 열어 page 를 넘긴다(테스트는 이 함수를 바꿔 쓴다)."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        ctx = main._launch(p, headless=True, mode="mobile")
+        try:
+            if not main._ensure_session(ctx):
+                raise main.LoginRequired()
+            yield ctx.pages[0] if ctx.pages else ctx.new_page()
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+def _wish_fail(message: str, kind: str = "") -> dict:
+    wish_add_line(f"[위시] {message}")
+    with WISH["lock"]:
+        WISH["result"] = {"kind": kind, "error": message, "deleted": 0, "failed": 0, "skipped": 0}
+    return {"ok": False, "error": message}
+
+
+def _wish_begin(kind: str):
+    with WISH["lock"]:
+        WISH.update({"phase": "running", "lines": [], "total": 0, "result": None,
+                     "started_at": now_text(), "finished_at": None})
+    wish_add_line(f"[위시] {now_text()} · "
+                  + ("미리보기 시작(지우지 않음)" if kind == "preview" else "발표 완료 위시 삭제 시작"))
+
+
+def _wish_end():
+    with WISH["lock"]:
+        WISH["phase"] = "idle"
+        WISH["finished_at"] = now_text()
+
+
+def _wish_work(kind: str, token: str = "", confirm_text: str = "") -> dict:
+    with _open_wish_browser() as page:
+        wish_add_line("[위시] 위시 목록을 읽는 중…")
+        items = main.fetch_wish_list(page)
+        if items is None:
+            return _wish_fail("위시 목록을 읽지 못했습니다(로그인·위시 화면 확인). 지우지 않았습니다.", kind)
+        wish_add_line(f"[위시] 위시 {len(items)}개를 읽었습니다.")
+
+        cfg = main.load_notion_config()
+        if not cfg:
+            return _wish_fail("노션 설정(notion_secret.json)이 없습니다 — 대조할 노션 DB가 필요해 지우지 않았습니다. "
+                              "⚙ 설정 변경에서 저장해 주세요.", kind)
+        rows = main.notion_rows(cfg)
+        live = main.collect_campaigns(10)
+        plan = main.wish_cleanup_plan(items, rows, live)
+        if not plan.get("ok"):
+            return _wish_fail(plan.get("error") or "노션과 대조하지 못했습니다.", kind)
+
+        wish_add_line(f"[노션] '{cfg.get('column')}' · DB {plan['notion_rows']}행 · 지금 모집 중 {plan['live_count']}건")
+        wish_add_line(f"[위시] {plan['summary']}")
+        for cand in plan["candidates"][:300]:
+            wish_add_line(f"  · 지울 후보: {cand.get('title') or '(상품명 없음)'} (상품 {cand['productId']})")
+        for keep in plan["kept"][:30]:
+            wish_add_line(f"  · 보존: {keep.get('title') or '(상품명 없음)'} — {keep.get('reason')}")
+
+        with WISH["lock"]:
+            WISH["plan"] = plan
+            previous_token = WISH.get("token")
+
+        if kind == "preview":
+            with WISH["lock"]:
+                WISH["token"] = plan["token"]
+                WISH["result"] = {"kind": "preview", "candidates": len(plan["candidates"])}
+            if not plan["candidates"]:
+                wish_add_line("[위시] 지울 품목이 없습니다 — 위시와 노션이 이미 맞습니다.")
+            else:
+                wish_add_line("[위시] 미리보기만 했습니다. 목록을 확인한 뒤 [선택 항목 위시에서 삭제]를 눌러 주세요.")
+            return {"ok": True, "plan": plan}
+
+        if not token or token != (previous_token or ""):
+            return _wish_fail("미리보기 확인 후에만 삭제할 수 있습니다. [🧹 발표 완료 위시 정리]를 먼저 눌러 목록을 확인해 주세요.",
+                              kind)
+        if token != plan["token"]:
+            return _wish_fail("위시 목록이 미리보기 때와 달라졌습니다. [🧹 발표 완료 위시 정리]를 다시 눌러 확인해 주세요. 지우지 않았습니다.",
+                              kind)
+        if plan["risk"] and str(confirm_text or "").strip() != "삭제":
+            return _wish_fail("삭제 후보가 전체 위시의 대부분입니다. 계속하려면 확인 문구 '삭제'를 입력해 주세요.", kind)
+
+        candidates = plan["candidates"]
+        if not candidates:
+            with WISH["lock"]:
+                WISH["result"] = {"kind": "cleanup", "deleted": 0, "failed": 0, "skipped": 0,
+                                  "done": True, "details": []}
+                WISH["token"] = plan["token"]
+            wish_add_line("[위시] 지울 품목이 없습니다 — 아무것도 지우지 않았습니다.")
+            return {"ok": True, "result": WISH["result"]}
+
+        deleted = failed = 0
+        details = []
+        streak_fail = 0
+        for idx, cand in enumerate(candidates, 1):
+            if main.stop_requested():
+                wish_add_line("[위시] 중단 요청 — 남은 품목은 그대로 두었습니다.")
+                break
+            if streak_fail >= 3:
+                wish_add_line("[위시] 연속 3건 실패 — 서버가 막았을 수 있어 남은 품목은 두고 멈췄습니다.")
+                break
+            wish_add_line(f"({idx}/{len(candidates)}) {str(cand.get('title') or '')[:42]} … ")
+            try:
+                res = main.wish_remove(page, cand["productId"])
+            except main.LoginRequired:
+                return _wish_fail("로그인이 풀려 멈췄습니다. [카카오 로그인 창 열기]로 다시 로그인해 주세요.", kind)
+            if res.get("ok"):
+                deleted += 1
+                streak_fail = 0
+                wish_add_line("  → 위시에서 지웠습니다." if res.get("verified") is not False
+                              else "  → 삭제 요청 성공(서버 반영은 확인 못함).")
+            else:
+                failed += 1
+                streak_fail += 1
+                wish_add_line(f"  → 실패: {res.get('error') or '알 수 없음'}")
+            details.append({"productId": cand["productId"], "title": cand.get("title"),
+                            "ok": bool(res.get("ok")), "error": res.get("error")})
+            if idx < len(candidates):
+                time.sleep(random.uniform(0.6, 1.1))    # 손으로 누르는 것과 비슷한 간격
+
+        skipped = len(candidates) - deleted - failed
+        result = {"kind": "cleanup", "deleted": deleted, "failed": failed, "skipped": skipped,
+                  "done": True, "details": details}
+        with WISH["lock"]:
+            WISH["result"] = result
+            WISH["token"] = plan["token"]   # 같은 미리보기로 다시 지우지 못하게(지운 뒤에는 새 미리보기)
+        wish_add_line(f"[위시] 정리 끝 — 삭제 {deleted}건 / 실패 {failed}건 / 건너뜀 {skipped}건")
+        return {"ok": True, "result": result}
+
+
+def _wish_blocked() -> str | None:
+    """위시 정리를 지금 시작하면 안 되는 이유(없으면 None).
+
+    신청 작업·로그인 창과 같은 브라우저 프로필을 쓰므로 동시에 열면 프로필이 잠긴다.
+    """
+    if job_running():
+        return "자동 신청이 도는 중입니다. 끝난 뒤에 위시 정리를 해 주세요."
+    proc = STATE.get("proc")
+    if proc is not None and proc.poll() is None:
+        return "로그인 창이 열려 있습니다. 그 창을 닫은 뒤에 위시 정리를 해 주세요."
+    return None
+
+
+def wish_preview() -> dict:
+    """미리보기(동기) — 위시와 노션을 대조해 삭제 후보만 보여 준다. 지우지는 않는다."""
+    blocked = _wish_blocked()
+    if blocked:
+        return {"ok": False, "error": blocked}
+    _wish_begin("preview")
+    try:
+        return _wish_work("preview")
+    except main.LoginRequired:
+        return _wish_fail("로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요.", "preview")
+    except Exception as exc:
+        return _wish_fail(f"위시 미리보기 중 오류: {type(exc).__name__}: {str(exc)[:120]}", "preview")
+    finally:
+        _wish_end()
+
+
+def wish_cleanup(token: str = "", confirm_text: str = "") -> dict:
+    """삭제(동기) — 미리보기 지문이 그대로일 때만 실제로 지운다(위험 비율이면 확인 문구 필요)."""
+    blocked = _wish_blocked()
+    if blocked:
+        return {"ok": False, "error": blocked}
+    with WISH["lock"]:
+        preview_token = WISH.get("token")
+    if not token or token != preview_token:
+        return {"ok": False, "error": "미리보기 확인 후에만 삭제할 수 있습니다. "
+                                        "[🧹 발표 완료 위시 정리]를 먼저 눌러 목록을 확인해 주세요."}
+    _wish_begin("cleanup")
+    try:
+        return _wish_work("cleanup", token, confirm_text)
+    except main.LoginRequired:
+        return _wish_fail("로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요.", "cleanup")
+    except Exception as exc:
+        return _wish_fail(f"위시 정리 중 오류: {type(exc).__name__}: {str(exc)[:120]}", "cleanup")
+    finally:
+        _wish_end()
+
+
+def start_wish_job(kind: str = "preview", token: str = "", confirm_text: str = "") -> dict:
+    """웹 버튼용 — 위시 미리보기/삭제를 백그라운드 스레드로 시작한다(화면은 /api/wish-status 로 읽는다)."""
+    blocked = _wish_blocked()
+    if blocked:
+        return {"ok": False, "error": blocked}
+    with WISH["lock"]:
+        if WISH["phase"] == "running":
+            return {"ok": False, "error": "위시 정리가 이미 도는 중입니다. 끝날 때까지 기다려 주세요."}
+        preview_token = WISH.get("token")
+    if kind == "cleanup" and (not token or token != preview_token):
+        return {"ok": False, "error": "미리보기 확인 후에만 삭제할 수 있습니다. "
+                                        "[🧹 발표 완료 위시 정리]를 먼저 눌러 목록을 확인해 주세요."}
+    target = wish_preview if kind == "preview" else (lambda: wish_cleanup(token, confirm_text))
+
+    def run():
+        try:
+            target()
+        finally:
+            # 대상이 시작 전에 거부되어 끝나지 않은 경우에도 '정리 중'이 남지 않게 한다
+            with WISH["lock"]:
+                if WISH["phase"] == "running":
+                    WISH["phase"] = "idle"
+                    WISH["finished_at"] = now_text()
+
+    with WISH["lock"]:
+        WISH["phase"] = "running"        # 두 번 눌러 두 작업이 겹치지 않게 먼저 잡아 둔다
+        WISH["started_at"] = now_text()
+    thread = threading.Thread(target=run, daemon=True, name="wish-job")
+    thread.start()
+    return {"ok": True, "kind": kind}
+
+
 def api_status() -> dict:
     raw = read_secret()
     cfg = main.load_notion_config()
@@ -1078,6 +1446,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(log_payload(since))
         elif path == "/api/accounts":
             self._json(read_accounts())
+        elif path == "/api/wish-status":
+            q = urllib.parse.parse_qs(parsed.query)
+            try:
+                since = int((q.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            self._json(wish_status(since))
         elif path == "/favicon.ico":
             self._send(204, b"", "image/x-icon")
         else:
@@ -1116,6 +1491,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(start_login(payload.get("login_id") or ""))
         elif path == "/api/accounts":
             self._json(save_accounts(payload.get("text") if payload.get("text") is not None else ""))
+        elif path == "/api/accounts-add":
+            self._json(add_account(payload.get("label") or "", payload.get("account") or ""))
+        elif path == "/api/accounts-update":
+            self._json(update_account(payload.get("original") or "", payload.get("label") or "",
+                                      payload.get("account") or ""))
+        elif path == "/api/accounts-delete":
+            self._json(delete_account(payload.get("account") or ""))
+        elif path == "/api/wish-preview":
+            self._json(start_wish_job("preview"))
+        elif path == "/api/wish-cleanup":
+            self._json(start_wish_job("cleanup", payload.get("token") or "",
+                                      payload.get("confirm_text") or ""))
         elif path == "/api/check-login":
             self._json({"ok": True, **check_login()})
         elif path == "/api/logout":
@@ -1287,6 +1674,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
   button.acct .who{flex:1 1 auto;word-break:break-all}
   .modal-foot{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;
         border-top:1px solid var(--line);padding-top:12px}
+  .acct-row{display:flex;align-items:center;gap:8px;justify-content:space-between;
+        padding:8px 10px;border:1px solid var(--line);border-radius:10px;margin-bottom:6px}
+  .acct-row .who{word-break:break-all;font-size:14px}
+  .acct-row .acct-actions{display:flex;gap:6px;flex:0 0 auto}
+  .acct-row .btn{padding:6px 10px;font-size:13px}
   footer{color:var(--muted);font-size:12px;text-align:center;margin-top:22px}
   @media (max-width:640px){.wrap{padding:16px 12px 48px}h1{font-size:18px}.card{padding:14px}}
 </style>
@@ -1312,6 +1704,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
       </label>
       <button class="btn" id="btnReloadAccounts" type="button">↻ 메모장 불러오기</button>
       <button class="btn" id="btnEditAccounts" type="button">📝 메모장 편집</button>
+      <button class="btn" id="btnManageAccounts" type="button">⚙ 아이디 관리</button>
     </div>
     <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있고, <b>[카카오 로그인 창 열기]를 누르면 팝업에서 골라 바로 열 수 있습니다</b>(↑/↓·1~9·Enter=열기, Esc=닫기). 고른 아이디는 로그인 화면 <b>아이디 칸에 미리 채워지고 커서는 비밀번호 칸으로 이동</b>합니다 — 마우스 없이 비밀번호만 치고 Enter. 비밀번호는 채우지도 저장하지도 않습니다.</p>
     <div class="banner" id="accountsBanner"></div>
@@ -1442,6 +1835,25 @@ PAGE_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="card">
+    <h2>위시 정리 <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· 발표 끝난 체험단 위시 정리</span></h2>
+    <div class="row">
+      <button class="btn primary" id="btnWishPreview">🧹 발표 완료 위시 정리</button>
+      <button class="btn danger" id="btnWishConfirm" disabled>선택 항목 위시에서 삭제</button>
+      <span id="wishPill" class="pill"><i class="dot"></i>대기 중</span>
+    </div>
+    <p class="hint">노션 현황표에 <b>없는</b> 위시 = 이미 마감·발표가 끝나 노션에서 지워진 품목입니다. 먼저 <b>[🧹 발표 완료 위시 정리]</b>로 <b>조회만</b> 하고 목록을 확인한 뒤 [선택 항목 위시에서 삭제]를 눌러야 실제로 지웁니다. 노션 조회가 실패하거나 행이 너무 적으면 안전을 위해 멈춥니다. 지금 모집 중인 체험단(노션에 아직 안 적힌 신규 상품)은 지우지 않고 보존합니다.</p>
+    <div class="banner" id="wishBanner"></div>
+    <div class="summary" id="wishSummary" style="display:none"></div>
+    <div class="tbl-wrap empty" id="wishTblWrap">
+      <table>
+        <thead><tr><th class="num">#</th><th>상품명</th><th class="num">상품 ID</th><th>판단</th></tr></thead>
+        <tbody id="wishTblBody"></tbody>
+      </table>
+    </div>
+    <pre id="wishLog" style="display:none"></pre>
+  </section>
+
   <footer>이 화면은 이 PC 안에서만 열립니다 · 외부 전송 없음 · <span id="foot">표준 라이브러리만 사용</span></footer>
 </div>
 
@@ -1453,8 +1865,33 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <p class="hint">클릭하거나 <b>↑</b>/<b>↓</b> 이동 · <b>1~9</b> 바로 선택 · <b>Enter</b> 열기 · <b>Esc</b> 닫기</p>
     <div class="modal-list" id="loginModalList"></div>
     <div class="modal-foot">
+      <button class="btn" id="btnLoginManage" type="button">✏️ 아이디 관리</button>
       <button class="btn" id="btnLoginNoId" type="button">(아이디 입력 없이 그냥 열기)</button>
       <button class="btn" id="btnLoginModalClose" type="button">닫기</button>
+    </div>
+  </div>
+</div>
+
+<!-- 아이디 관리 팝업: 추가·수정·삭제 → accounts.txt 에 바로 저장 -->
+<div class="modal-back" id="acctModal" role="dialog" aria-modal="true" aria-labelledby="acctModalTitle">
+  <div class="modal">
+    <h3 id="acctModalTitle" tabindex="-1">카카오 로그인 아이디 관리</h3>
+    <p class="hint">추가·수정·삭제한 내용은 <code>accounts.txt</code> 에 바로 저장됩니다(이 PC에만 · 깃허브에 올라가지 않음).</p>
+    <div class="modal-list" id="acctModalList"></div>
+    <div class="row" style="margin-top:10px">
+      <label class="field">표시명·메모 <span class="muted">(선택)</span>
+        <input type="text" id="acctLabel" maxlength="40" placeholder="예) 엄마" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">카카오 아이디
+        <input type="text" id="acctValue" maxlength="120" placeholder="예) mom@kakao.com" autocomplete="off" spellcheck="false">
+      </label>
+      <button class="btn primary" id="btnAcctSave" type="button">추가</button>
+      <button class="btn" id="btnAcctCancelEdit" type="button" style="display:none">수정 취소</button>
+    </div>
+    <div class="banner" id="acctBanner"></div>
+    <div class="modal-foot">
+      <span class="muted" id="acctModalNote"></span>
+      <button class="btn" id="btnAcctClose" type="button">닫기</button>
     </div>
   </div>
 </div>
@@ -1549,6 +1986,81 @@ async function loadAccounts(quiet){
       ? `메모장에서 아이디 ${r.count}개를 불러왔습니다. (${r.name || "accounts.txt"})`
       : "accounts.txt 가 아직 없습니다. [📝 메모장 편집]으로 아이디를 적고 저장하면 다음부터 골라 쓸 수 있습니다.", "info");
   }
+}
+
+/* ── 아이디 관리 팝업(추가·수정·삭제) ─────────────── */
+let acctOriginal = "";
+
+function resetAcctForm(){
+  acctOriginal = "";
+  $("acctLabel").value = "";
+  $("acctValue").value = "";
+  $("btnAcctSave").textContent = "추가";
+  $("btnAcctCancelEdit").style.display = "none";
+}
+
+function renderAcctModal(){
+  $("acctModalNote").textContent = accounts.length ? `저장된 아이디 ${accounts.length}개` : "저장된 아이디가 없습니다";
+  $("acctModalList").innerHTML = accounts.map(a =>
+    '<div class="acct-row"><span class="who">' + (a.label ? `<b>${esc(a.label)}</b> · ` : "") + esc(a.account) + '</span>'
+    + '<span class="acct-actions"><button type="button" class="btn" data-edit="' + esc(a.account) + '">수정</button>'
+    + '<button type="button" class="btn danger" data-del="' + esc(a.account) + '">삭제</button></span></div>').join("");
+}
+
+function openAcctModal(){
+  if(modalOpen) closeLoginModal();
+  $("acctModal").style.display = "flex";
+  resetAcctForm();
+  banner($("acctBanner"), "", "");
+  loadAccounts(true).then(() => { renderAcctModal(); try{ $("acctValue").focus(); }catch(e){} });
+}
+
+function closeAcctModal(){
+  $("acctModal").style.display = "none";
+}
+
+function editAcct(account){
+  const row = accounts.find(a => a.account === account);
+  if(!row) return;
+  acctOriginal = row.account;
+  $("acctLabel").value = row.label || "";
+  $("acctValue").value = row.account;
+  $("btnAcctSave").textContent = "수정 저장";
+  $("btnAcctCancelEdit").style.display = "inline-flex";
+  try{ $("acctValue").focus(); }catch(e){}
+}
+
+async function saveAcct(){
+  const label = $("acctLabel").value.trim();
+  const account = $("acctValue").value.trim();
+  if(!account){ banner($("acctBanner"), "카카오 아이디를 입력해 주세요.", "err"); return; }
+  const btn = $("btnAcctSave");
+  btn.disabled = true;
+  try{
+    const r = acctOriginal
+      ? await api("/api/accounts-update", { original: acctOriginal, label, account })
+      : await api("/api/accounts-add", { label, account });
+    if(!r.ok){ banner($("acctBanner"), r.error || "저장하지 못했습니다.", "err"); return; }
+    renderAccounts(r);
+    $("accountsText").value = r.text || "";
+    resetAcctForm();
+    renderAcctModal();
+    banner($("acctBanner"), (r.action === "update" ? "수정했습니다." : "추가했습니다.")
+      + ` (아이디 ${r.count}개 · accounts.txt 에 저장)`, "info");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteAcct(account){
+  if(!confirm(`'${account}' 를 목록에서 지울까요?\n(카카오 계정 자체는 지워지지 않고, accounts.txt 에서만 뺍니다)`)) return;
+  const r = await api("/api/accounts-delete", { account });
+  if(!r.ok){ banner($("acctBanner"), r.error || "지우지 못했습니다.", "err"); return; }
+  renderAccounts(r);
+  $("accountsText").value = r.text || "";
+  if(acctOriginal && acctOriginal.toLowerCase() === account.toLowerCase()) resetAcctForm();
+  renderAcctModal();
+  banner($("acctBanner"), `지웠습니다. (아이디 ${r.count}개 · accounts.txt 에 저장)`, "info");
 }
 
 /* ── 로그인 아이디 선택 팝업(모달) ─────────────────── */
@@ -1925,6 +2437,94 @@ async function refreshLog(){
   if(!running && r.summary) showSummary(r.summary);
 }
 
+/* ── 위시 정리(발표 완료) ───────────────────────── */
+let wishSince = 0, wishPlan = null, wishToken = "", wishBusy = false;
+
+function renderWishPlan(plan){
+  wishPlan = plan || null;
+  wishToken = (plan && plan.token) || "";
+  const sum = $("wishSummary");
+  if(!plan){
+    sum.style.display = "none";
+    $("wishTblWrap").className = "tbl-wrap empty";
+    $("wishTblBody").innerHTML = "";
+    return;
+  }
+  sum.style.display = "block";
+  sum.textContent = plan.summary || "";
+  const cands = plan.candidates || [];
+  const rows = cands.map((c, i) => `<tr>
+    <td class="num">${i + 1}</td>
+    <td><a href="${esc(c.url)}" target="_blank" rel="noreferrer">${esc(c.title || "(상품명 없음)")}</a></td>
+    <td class="num">${esc(c.productId)}</td>
+    <td class="muted">${esc(c.reason || "")}</td></tr>`);
+  if(!rows.length) rows.push('<tr><td colspan="4" class="muted">지울 후보가 없습니다 — 위시와 노션이 이미 맞습니다.</td></tr>');
+  $("wishTblBody").innerHTML = rows.join("");
+  $("wishTblWrap").className = "tbl-wrap";
+  $("btnWishConfirm").disabled = wishBusy || !cands.length;
+}
+
+async function refreshWish(){
+  let r;
+  try { r = await api("/api/wish-status?since=" + wishSince); } catch(e) { return; }
+  if(r.lines && r.lines.length){
+    const box = $("wishLog");
+    box.style.display = "block";
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    box.textContent += (box.textContent ? "\n" : "") + r.lines.join("\n");
+    wishSince = r.total;
+    if(atBottom) box.scrollTop = box.scrollHeight;
+  }
+  const running = !!r.running;
+  wishBusy = running;
+  $("btnWishPreview").disabled = running;
+  setPill($("wishPill"), running ? "warn" : ((r.result && r.result.error) ? "bad" : "ok"), running ? "정리 중" : "대기 중");
+  if(r.plan) renderWishPlan(r.plan);
+  if(running) return;
+  const res = r.result || null;
+  if(res && res.error){
+    banner($("wishBanner"), res.error, "err");
+    $("btnWishConfirm").disabled = true;
+  } else if(res && res.kind === "preview"){
+    banner($("wishBanner"), res.candidates
+      ? `미리보기 완료 — 지울 후보 ${res.candidates}개. 목록을 확인한 뒤 [선택 항목 위시에서 삭제]를 눌러 주세요.`
+      : "미리보기 완료 — 지울 후보가 없습니다(위시와 노션이 이미 맞습니다).", "info");
+  } else if(res && res.kind === "cleanup"){
+    banner($("wishBanner"), `위시 정리 끝 — 삭제 ${res.deleted || 0}건 / 실패 ${res.failed || 0}건`
+      + (res.skipped ? ` / 건너뜀 ${res.skipped}건` : ""), (res.failed ? "err" : "info"));
+    $("btnWishConfirm").disabled = true;
+  }
+}
+
+async function startWishPreview(){
+  wishSince = 0; wishToken = ""; wishPlan = null;
+  $("wishLog").textContent = ""; $("wishLog").style.display = "none";
+  $("wishSummary").style.display = "none";
+  $("wishTblBody").innerHTML = ""; $("wishTblWrap").className = "tbl-wrap empty";
+  $("btnWishConfirm").disabled = true;
+  banner($("wishBanner"), "위시와 노션을 대조하는 중…", "info");
+  const r = await api("/api/wish-preview", {});
+  if(!r.ok){ banner($("wishBanner"), r.error || "위시 정리를 시작하지 못했습니다.", "err"); return; }
+  refreshWish();
+}
+
+async function startWishCleanup(){
+  if(!wishToken || !wishPlan){ banner($("wishBanner"), "먼저 [🧹 발표 완료 위시 정리]를 눌러 목록을 확인해 주세요.", "err"); return; }
+  let confirmText = "";
+  if(wishPlan.risk){
+    const answer = prompt("삭제 후보가 전체 위시의 대부분입니다.\n계속하려면 '삭제'라고 입력하세요.");
+    if(answer === null) return;
+    confirmText = answer.trim();
+  }
+  const n = (wishPlan.candidates || []).length;
+  if(!confirm(`위시에서 ${n}개를 지울까요?\n이 작업은 되돌릴 수 없습니다(다시 위시에 담아야 합니다).`)) return;
+  $("btnWishConfirm").disabled = true;
+  wishSince = 0; $("wishLog").textContent = "";
+  const r = await api("/api/wish-cleanup", { token: wishToken, confirm_text: confirmText });
+  if(!r.ok){ banner($("wishBanner"), r.error || "삭제를 시작하지 못했습니다.", "err"); $("btnWishConfirm").disabled = false; return; }
+  refreshWish();
+}
+
 /* ── 이벤트 ─────────────────────────────────────────── */
 $("modeSeg").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-mode]");
@@ -2080,6 +2680,27 @@ $("btnSaveAccounts").onclick = async () => {
     btn.disabled = false;
   }
 };
+$("btnManageAccounts").onclick = openAcctModal;
+$("btnLoginManage").onclick = openAcctModal;
+$("btnAcctClose").onclick = closeAcctModal;
+$("btnAcctCancelEdit").onclick = () => { resetAcctForm(); banner($("acctBanner"), "", ""); };
+$("btnAcctSave").onclick = saveAcct;
+$("acctValue").addEventListener("keydown", (e) => { if(e.key === "Enter"){ e.preventDefault(); saveAcct(); } });
+$("acctLabel").addEventListener("keydown", (e) => { if(e.key === "Enter"){ e.preventDefault(); saveAcct(); } });
+$("acctModalList").addEventListener("click", (e) => {
+  const b = (e.target && e.target.closest) ? e.target.closest("button") : null;
+  if(!b) return;
+  if(b.dataset.edit) editAcct(b.dataset.edit);
+  else if(b.dataset.del) deleteAcct(b.dataset.del);
+});
+$("acctModal").addEventListener("click", (e) => {
+  if(e.target === $("acctModal")) closeAcctModal();   /* 어두운 바깥을 누르면 닫기 */
+});
+document.addEventListener("keydown", (ev) => {
+  if(ev.key === "Escape" && $("acctModal").style.display === "flex"){ try{ ev.preventDefault(); }catch(e){} closeAcctModal(); }
+});
+$("btnWishPreview").onclick = startWishPreview;
+$("btnWishConfirm").onclick = startWishCleanup;
 $("alarmOn").addEventListener("change", async () => {
   alarmOn = $("alarmOn").checked;
   lsSet(ALARM_KEY, alarmOn ? "1" : "0");
@@ -2099,8 +2720,10 @@ loadAccounts(true);
 
 refreshStatus();
 refreshLog();
+refreshWish();
 setInterval(refreshStatus, 5000);
 setInterval(refreshLog, 1200);
+setInterval(refreshWish, 1200);
 </script>
 </body>
 </html>

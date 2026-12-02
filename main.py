@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import csv
 import difflib
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -57,6 +58,24 @@ APPLY_PAGE = BASE + "/giftbox/trial-campaign/{cid}/apply"
 DETAIL_API = BASE + "/a/partner-trial/api/v1/trial-campaigns/{cid}"
 # 상품 위시(선물함) 담김 여부. 응답: {"wished": bool, "visibleTo": "others"|"me"|null}
 WISH_STATE_API = BASE + "/a/product-detail/v1/items/{pid}/wishes/wish"
+# 위시(선물함) 전체 목록 — 2026-12-02 gift 번들 chunk-CD2TIRVS 실측
+#   응답: {"wishList": {"contents": [{product: {...}, alternativeProducts: [...]}], "last": bool}, "nextKey": "..."}
+WISH_LIST_API = BASE + "/a/v1/wish/wishes/all"
+WISH_LIST_REFERER = BASE + "/giftbox/wish"
+WISH_LIST_PAGE_SIZE = 50
+WISH_LIST_MAX_PAGES = 30
+# 위시 해제 — 2026-12-02 실측으로 살아 있는 주소는 첫 번째(DELETE, 미로그인 시 401).
+# 나머지는 화면·API 개편에 대비한 후보(지금은 404).
+WISH_DELETE_APIS = (
+    BASE + "/a/v1/items/{pid}/wishes/wish",
+    BASE + "/a/product-detail/v1/items/{pid}/wishes/wish",
+    BASE + "/a/v2/items/{pid}/wishes/wish",
+)
+# 위시 정리 안전장치 — 노션 조회가 0건·소수건일 때 전량 삭제되는 사고를 막는다.
+WISH_MIN_NOTION_ROWS = 10
+# 삭제 후보가 위시의 이 비율을 넘으면 '위험'으로 보고 한 번 더 확인을 받는다.
+WISH_RISK_SHARE = 0.8
+WISH_RISK_MIN_COUNT = 5
 # 신청이 거부될 때 화면에 뜨는 catch-all 팝업 문구(번들 chunk-2BRB6BUS 실측)
 APPLY_DENIED_TEXT = "체험단에 응모하지 못했어요"
 
@@ -111,6 +130,12 @@ LOGIN_PASSWORD_SELECTORS = (
     'input[type="password"]',
     'input[autocomplete="current-password"]',
 )
+# 비밀번호 칸 커서 — 화면이 늦게 그려지거나 창이 앞으로 안 나올 수 있어 잠깐 반복해 본다.
+LOGIN_FOCUS_WAIT_SECONDS = 3.0
+LOGIN_FOCUS_RETRY_MS = 250
+# 비밀번호 칸이 그려지기를 기다릴 때 쓰는 묶음 셀렉터(한 번만 기다린다).
+LOGIN_PASSWORD_WAIT_SELECTOR = ('input[type="password"], input[name="password"], '
+                                'input[autocomplete="current-password"]')
 
 # 목록 API 정렬은 CREATED_AT만 허용된다.
 # sortProperty=APPLY_COUNT 는 서버가 HTTP 400 을 돌려주므로, 인기순은 받아온 뒤 로컬에서 정렬한다.
@@ -1828,39 +1853,93 @@ def _verify_mobile_session(p) -> tuple:
             pass
 
 
-def _focus_login_password(page) -> bool:
+def _active_is(loc):
+    """이 칸이 지금 document.activeElement 인지. 확인할 수 없으면 None(판단 보류)."""
+    try:
+        return bool(loc.evaluate("el => el === document.activeElement"))
+    except Exception:
+        return None
+
+
+def _focus_login_password(page, wait_seconds: float = LOGIN_FOCUS_WAIT_SECONDS) -> bool:
     """로그인 창의 비밀번호 입력칸으로 커서를 옮긴다(비밀번호 입력·클릭 제출은 하지 않음).
 
-    아이디를 fill() 한 직후 불러, 사용자가 마우스 없이 바로 비밀번호를 치고 Enter 로 로그인하도록 돕는다.
-    화면 개편에 대비해 셀렉터를 차례로 시도하고, DOM focus() 가 막히면 칸을 한 번 눌러 커서를 넣는다.
-    포커스는 편의 기능이므로 어떤 경우에도 예외를 밖으로 던지지 않는다(실패해도 로그인 흐름은 그대로).
+    실사용 보고(2026-12-01): 창이 열려도 커서가 비밀번호가 아니라 주소창에 있어 바로 타이핑이 안 됐다.
+      · DOM focus() 만으로는 크롬 창의 UI 포커스(주소창)가 웹 화면으로 넘어오지 않는다.
+      · 그래서 ① 창을 앞으로(bring_to_front·window.focus) ② 비밀번호 칸이 보일 때까지 기다린 뒤
+        ③ 실제 좌표 클릭으로 캐럿을 넣고 ④ document.activeElement 로 확인하는 순서로 바꿨다.
+        ③이 막히면 DOM focus() 로 폴백하고, 포커스는 편의 기능이라 어떤 경우에도 예외를 밖으로 던지지 않는다.
     """
-    for sel in LOGIN_PASSWORD_SELECTORS:
+    # ① 창을 앞으로 — 주소창이 아니라 웹 화면이 키보드를 받게 한다.
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    try:
+        page.evaluate("() => window.focus()")
+    except Exception:
+        pass
+    try:
+        deadline = time.time() + max(0.0, float(wait_seconds or 0))
+    except (TypeError, ValueError):
+        deadline = time.time()
+    attempts = 0
+    max_attempts = 12                # 짧은 시간에 수백 번 되풀이하지 않게 횟수도 제한
+    while attempts < max_attempts:
+        attempts += 1
+        # ② 비밀번호 칸이 실제로 그려질 때까지 잠깐 기다린다(비동기 렌더링 대비).
         try:
-            loc = page.locator(sel).first
-            if not _visible(loc):
-                continue
-            try:
-                loc.focus(timeout=2000)
-                return True
-            except Exception:
-                pass
-            try:                       # Playwright focus 가 막히면 페이지 안에서 직접 focus()
-                loc.evaluate("el => el.focus()")
-                return True
-            except Exception:
-                pass
-            try:
-                loc.click(timeout=2000)    # 마지막 폴백 — 칸을 눌러 커서를 넣는다
-                return True
-            except Exception:
-                continue
+            page.wait_for_selector(LOGIN_PASSWORD_WAIT_SELECTOR, state="visible", timeout=500)
         except Exception:
-            continue
+            pass
+        for sel in LOGIN_PASSWORD_SELECTORS:
+            try:
+                loc = page.locator(sel).first
+                if not _visible(loc):
+                    continue
+                try:
+                    loc.scroll_into_view_if_needed(timeout=1000)
+                except Exception:
+                    pass
+                # ③ 첫 순위: 실제 좌표 클릭 — 캐럿을 넣고 크롬의 주소창 포커스를 웹 화면으로 옮긴다.
+                try:
+                    loc.click(timeout=2000)
+                    if _active_is(loc) is not False:
+                        return True
+                except Exception:
+                    pass
+                # ③-2: Playwright focus()
+                try:
+                    loc.focus(timeout=2000)
+                    if _active_is(loc) is not False:
+                        return True
+                except Exception:
+                    pass
+                # ③-3: 페이지 안에서 직접 focus()
+                try:
+                    loc.evaluate("el => el.focus()")
+                    if _active_is(loc) is not False:
+                        return True
+                except Exception:
+                    pass
+            except Exception:
+                continue          # 다음 셀렉터로 넘어간다(화면 개편·일시 렌더링 실패 대비)
+        if time.time() >= deadline:
+            return False
+        # ④ 화면이 늦게 떠도 다시 시도(사용자는 잠깐 기다리기만 하면 된다).
+        delay = min(LOGIN_FOCUS_RETRY_MS / 1000.0, max(0.0, deadline - time.time()))
+        started = time.time()
+        try:
+            page.wait_for_timeout(int(delay * 1000))
+        except Exception:
+            pass
+        if time.time() - started < delay * 0.5:     # 즉시 반환하는 환경에서도 촘촘히 돌지 않게
+            time.sleep(delay)
     return False
 
 
-def _fill_login_id(page, login_id: str, wait_seconds: float = LOGIN_ID_FILL_WAIT_SECONDS) -> bool:
+def _fill_login_id(page, login_id: str, wait_seconds: float = LOGIN_ID_FILL_WAIT_SECONDS,
+                   focus_wait_seconds: float = LOGIN_FOCUS_WAIT_SECONDS) -> bool:
     """로그인 창의 아이디 입력칸에 login_id 를 미리 채운다(비밀번호는 채우지 않음).
 
     카카오 로그인 주소(accounts.kakao.com/login)로 넘어간 뒤 화면이 그려질 때까지 잠깐 기다렸다가
@@ -1882,11 +1961,12 @@ def _fill_login_id(page, login_id: str, wait_seconds: float = LOGIN_ID_FILL_WAIT
                     continue
                 loc.fill(login_id, timeout=3000)
                 print(f"[로그인] 저장된 아이디를 미리 채웠습니다: {login_id}")
-                if _focus_login_password(page):
+                if _focus_login_password(page, focus_wait_seconds):
                     print("         커서를 비밀번호 칸으로 옮겼습니다 — 마우스 없이 비밀번호만 치고 Enter "
                           "(비밀번호는 저장하지 않습니다).")
                 else:
-                    print("         비밀번호만 입력하고 [로그인]을 눌러 주세요(비밀번호는 저장하지 않습니다).")
+                    print("         [안내] 비밀번호 칸에 커서를 두지 못했습니다 — 창에서 비밀번호 칸을 한 번 누른 뒤 "
+                          "비밀번호를 입력해 주세요(비밀번호는 저장하지 않습니다).")
                 return True
             except Exception:
                 continue          # 다음 셀렉터로 넘어간다(화면 개편·일시 렌더링 실패 대비)
@@ -1948,6 +2028,10 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
             page.goto(login_url, wait_until="domcontentloaded", timeout=60000)
         except Exception as exc:
             print(f"[경고] 로그인 페이지를 여는 중 지연이 있었습니다({type(exc).__name__}). 창을 직접 확인해 주세요.")
+        try:
+            page.bring_to_front()     # 새 크롬 창을 앞으로 — 주소창이 아니라 웹 화면이 키보드를 받게
+        except Exception:
+            pass
 
         # 아이디 미리 채우기 — 실패해도 아래 로그인 대기 흐름은 그대로 이어집니다.
         _fill_login_id(page, login_id)
@@ -2174,6 +2258,297 @@ def _ensure_wish(page, detail: dict | None, enabled: bool = True) -> str:
     if state is False:
         return "위시 담기 실패(서버 미반영)"
     return f"위시 담기 시도({clicked})"
+
+
+# ---- 위시(선물함) 목록 읽기 · 발표 완료 위시 정리 -----------------------------
+#   노션 현황표(🎁 카카오 체험단 응모 현황표)는 마감·발표가 지난 행이 주기적으로 삭제된다.
+#   그래서 "노션 DB 에 없는 위시 = 이미 발표가 끝난(종료된) 품목"으로 보고, 그 품목만 위시에서 뺀다.
+#   · 위시 목록: /a/v1/wish/wishes/all (2026-12-02 실측). 못 읽으면 위시 화면 DOM 으로 폴백.
+#   · 삭제: DELETE /a/v1/items/{productId}/wishes/wish → 위시 상태 GET 으로 반영 확인.
+#   · 안전: 노션 조회 성공 + 최소 행 수 + 미리보기 확인(토큰) + 위험 비율 재확인.
+# ---------------------------------------------------------------------------
+
+def _wish_product(entry) -> dict | None:
+    """위시 응답의 한 항목 → {"productId", "title", "brand", "url"}.
+
+    응답 모양이 개편돼도 읽히도록 product 중첩형과 평평한(flat) 형식을 모두 받는다.
+    상품 ID 를 못 읽은 항목은 지울 수 없으므로 목록에서 뺀다(None).
+    """
+    if not isinstance(entry, dict):
+        return None
+    product = entry.get("product") if isinstance(entry.get("product"), dict) else entry
+    raw_id = (product.get("id") if product.get("id") is not None else None) \
+        or product.get("productId") or entry.get("productId")
+    try:
+        pid = int(raw_id)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    title = product.get("name") or product.get("productName") or product.get("giftName") \
+        or product.get("title") or entry.get("productName") or entry.get("name") or ""
+    if not isinstance(title, str):
+        title = str(title or "")
+    brand = product.get("brandName") or entry.get("brandName") or ""
+    brand_obj = product.get("brand")
+    if not brand and isinstance(brand_obj, dict):
+        brand = brand_obj.get("name") or ""
+    return {"productId": pid, "title": title.strip(), "brand": str(brand or "").strip(),
+            "url": f"{BASE}/product/{pid}"}
+
+
+def parse_wish_page(data) -> tuple:
+    """위시 목록 응답 한 페이지 → (항목 목록, nextKey, last 여부)."""
+    if not isinstance(data, dict):
+        return [], None, True
+    wish_list = data.get("wishList") if isinstance(data.get("wishList"), dict) else data
+    contents = wish_list.get("contents")
+    if contents is None:
+        contents = data.get("contents")
+    items = [_wish_product(row) for row in (contents or []) if isinstance(row, dict)]
+    next_key = data.get("nextKey") or wish_list.get("nextKey")
+    last = wish_list.get("last")
+    if last is None:
+        last = data.get("last")
+    return [it for it in items if it], (str(next_key) if next_key else None), bool(last)
+
+
+# 위시 화면 DOM 폴백 — API 주소가 바뀌었을 때 화면의 상품 링크에서 상품 ID 를 읽는다.
+WISH_DOM_JS = """() => {
+  const out = [], seen = new Set();
+  const push = (href, text, alt) => {
+    const m = String(href || "").match(/\\/(?:product|gift)\\/(\\d{5,})/);
+    const pid = m ? Number(m[1]) : 0;
+    if (!pid || seen.has(pid)) return;
+    seen.add(pid);
+    const name = String(alt || (text || "").split("\\n")[0] || "").trim();
+    out.push({productId: pid, title: name, href: href || ""});
+  };
+  document.querySelectorAll('a[href*="/product/"], a[href*="/gift/"]').forEach(a => {
+    const img = a.querySelector("img");
+    push(a.getAttribute("href"), a.innerText, img ? (img.getAttribute("alt") || "") : "");
+  });
+  document.querySelectorAll("[data-product-id]").forEach(el => {
+    push("/product/" + el.getAttribute("data-product-id"), el.innerText, "");
+  });
+  return out;
+}"""
+
+
+def wish_list_from_dom(page, scrolls: int = 4) -> list | None:
+    """위시 화면(/giftbox/wish)의 DOM 에서 상품 링크를 읽는다(API 폴백). 못 읽으면 None."""
+    try:
+        page.goto(WISH_LIST_REFERER, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(1200)
+    except Exception:
+        return None
+    for _ in range(max(0, int(scrolls or 0))):
+        try:
+            page.mouse.wheel(0, 1200)
+            page.wait_for_timeout(400)
+        except Exception:
+            break
+    try:
+        raw = page.evaluate(WISH_DOM_JS)
+    except Exception:
+        return None
+    if not isinstance(raw, list):
+        return None
+    items = [_wish_product(row) for row in raw if isinstance(row, dict)]
+    return [it for it in items if it]
+
+
+def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
+    """내 위시 전체를 페이지 순회로 읽는다.
+
+    로그인이 풀렸으면 LoginRequired. API 로 못 읽으면 위시 화면 DOM 으로 한 번 더 시도한다.
+    일부 페이지만 읽고 끝난 경우(중간 실패·페이지 상한)는 잘못된 차집합을 만들지 않도록 None.
+    """
+    items, seen = [], set()
+    cursor, pages, failed = None, 0, False
+    first = True
+    while pages < max(1, int(max_pages or 1)):
+        if cursor:
+            url = f"{WISH_LIST_API}?nextKey={urllib.parse.quote(str(cursor), safe='')}"
+        elif first:
+            url = f"{WISH_LIST_API}?size={WISH_LIST_PAGE_SIZE}"
+        else:
+            url = WISH_LIST_API
+        data, _err = _json_get(page, url, WISH_LIST_REFERER)
+        if data is None:
+            failed = True
+            break
+        if first and not isinstance(data.get("wishList"), dict) and "contents" not in data:
+            # 목록 모양이 아니면 오류 봉투다 — INVALID_PAGE_SIZE 면 size 없이 한 번 더(번들 코드와 같은 방식)
+            code = str(((data.get("error") or {}).get("errorCode")) or data.get("errorCode") or "")
+            if "INVALID_PAGE_SIZE" in code:
+                data, _err = _json_get(page, WISH_LIST_API, WISH_LIST_REFERER)
+                if data is None or (not isinstance(data.get("wishList"), dict) and "contents" not in data):
+                    failed = True
+                    break
+            else:
+                failed = True
+                break
+        first = False
+        batch, cursor, last = parse_wish_page(data)
+        for it in batch:
+            pid = it["productId"]
+            if pid in seen:
+                continue
+            seen.add(pid)
+            items.append(it)
+        pages += 1
+        if last or not cursor:
+            cursor = None
+            break
+    if failed:
+        if items:
+            return None          # 중간에 끊김 — 일부만 보고 지우지 않는다
+        return wish_list_from_dom(page)
+    if cursor and pages >= max_pages:
+        return None              # 끝까지 못 읽음 — 일부만으로 판단하지 않는다
+    return items
+
+
+def wish_remove(page, product_id) -> dict:
+    """위시에서 상품 하나를 뺀다(DELETE). 성공 후 위시 상태 GET 으로 반영을 확인한다.
+
+    반환: {"ok": bool, "status": int|None, "verified": bool|None, "url": str, "error": str}
+    · verified=True  서버가 '위시 아님'으로 응답
+    · verified=None  삭제는 2xx 였지만 반영을 확인하지 못함(성공으로 단정하지 않되 실패도 아님)
+    """
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "상품 ID 가 올바르지 않습니다."}
+    headers = {"User-Agent": MOBILE_UA, "Accept": "application/json, text/plain, */*",
+               "Referer": WISH_LIST_REFERER}
+    last_error = ""
+    for tpl in WISH_DELETE_APIS:
+        url = tpl.format(pid=pid)
+        try:
+            resp = page.context.request.delete(url, headers=headers, timeout=20000)
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {str(exc)[:60]}"
+            continue
+        status = getattr(resp, "status", None)
+        if status == 401:
+            raise LoginRequired()
+        if status in (200, 201, 202, 204):
+            state = _wish_state(page, pid)
+            if state is False:
+                return {"ok": True, "status": status, "verified": True, "url": url}
+            if state is None:
+                return {"ok": True, "status": status, "verified": None, "url": url}
+            last_error = "서버가 아직 위시로 응답(삭제 미반영)"
+            continue
+        last_error = f"HTTP {status}"
+        if status in (404, 405):
+            continue             # 주소 후보를 바꿔 다시 시도
+    return {"ok": False, "status": None, "verified": None, "error": last_error or "삭제 실패"}
+
+
+def _norm_wish_text(text) -> str:
+    """상품명 비교용 정규화 — 대소문자·공백·기호·[브랜드] 제거."""
+    text = str(text or "").lower()
+    text = re.sub(r"\[[^\]]*\]", " ", text)
+    return re.sub(r"[^0-9a-z가-힣]", "", text)
+
+
+def _wish_title_match(a: str, b: str) -> bool:
+    """정규화된 두 상품명이 한쪽을 포함하는지(짧은 쪽 4자 이상일 때만)."""
+    if not a or not b:
+        return False
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 4 and short in long_
+
+
+def wish_plan_token(candidates) -> str:
+    """미리보기 목록의 지문 — 확정 시 목록이 그대로인지 비교하는 데 쓴다."""
+    ids = sorted(str(c.get("productId")) for c in (candidates or []) if c.get("productId") is not None)
+    return hashlib.sha1(("|".join(ids)).encode("utf-8")).hexdigest()[:16]
+
+
+def wish_cleanup_plan(wish_items, notion_rows, live_items=None,
+                      min_notion_rows: int = WISH_MIN_NOTION_ROWS) -> dict:
+    """위시 목록 − 노션 DB 차집합 → 삭제 후보.
+
+    동작
+      · 위시 상품이 노션 DB 행(캠페인 링크·상품명)에 있으면 보존
+      · 지금 모집 중인 체험단(카카오 목록)에 있으면 보존 — 노션에 아직 안 적힌 신규 상품을 지우지 않는다
+      · 둘 다 아니면 삭제 후보(이미 마감·발표가 끝나 노션에서 지워진 품목)
+    안전장치
+      · 노션 조회 실패(None) → 진행하지 않음
+      · 노션 행 < min_notion_rows → 진행하지 않음(0건·소수건일 때 전량 삭제 방지)
+      · 노션 행에서 캠페인 링크를 하나도 못 읽음 → 진행하지 않음(대조 불가)
+    """
+    if notion_rows is None:
+        return {"ok": False, "error": "노션 DB 를 읽지 못했습니다(토큰·DB ID·연결 권한 확인). "
+                                     "지우지 않고 멈췄습니다."}
+    rows = [r for r in (notion_rows or []) if isinstance(r, dict)]
+    min_rows = max(1, int(min_notion_rows or 1))
+    if len(rows) < min_rows:
+        return {"ok": False, "error": f"노션 DB 행이 {len(rows)}건뿐입니다(안전 기준 {min_rows}건). "
+                                     "일시적인 조회 문제일 수 있어 지우지 않고 멈췄습니다."}
+    notion_cids = {(r.get("campaignId") or "").strip() for r in rows}
+    notion_cids.discard("")
+    if not notion_cids:
+        return {"ok": False, "error": "노션 행에서 캠페인 링크를 하나도 읽지 못했습니다. "
+                                     "대조할 수 없어 지우지 않고 멈췄습니다."}
+    notion_titles = [t for t in (_norm_wish_text(r.get("title")) for r in rows) if len(t) >= 4]
+    live = [i for i in (live_items or []) if isinstance(i, dict)]
+    live_by_pid = {}
+    for item in live:
+        try:
+            live_by_pid[int(item.get("productId"))] = (item.get("campaignId") or "").strip()
+        except (TypeError, ValueError):
+            continue
+    live_titles = [t for t in (_norm_wish_text(item.get("campaignTitle") or item.get("title"))
+                               for item in live) if len(t) >= 4]
+
+    items, seen = [], set()
+    for raw in wish_items or []:
+        item = _wish_product(raw) if isinstance(raw, dict) else None
+        if not item:
+            continue
+        if item["productId"] in seen:
+            continue
+        seen.add(item["productId"])
+        items.append(item)
+
+    candidates, kept, skipped = [], [], []
+    for item in items:
+        pid, title = item["productId"], _norm_wish_text(item.get("title"))
+        cid = live_by_pid.get(pid) or ""
+        if cid and cid in notion_cids:
+            kept.append({**item, "reason": "노션 DB에 있음"})
+            continue
+        if title and any(_wish_title_match(title, nt) for nt in notion_titles):
+            kept.append({**item, "reason": "노션 DB에 있음(상품명 일치)"})
+            continue
+        if cid:
+            kept.append({**item, "reason": "모집 중(노션에 아직 없음)"})
+            continue
+        if title and any(_wish_title_match(title, lt) for lt in live_titles):
+            kept.append({**item, "reason": "모집 중(노션에 아직 없음)"})
+            continue
+        if not title:
+            skipped.append({**item, "reason": "상품명을 읽지 못해 보류"})
+            continue
+        candidates.append({**item, "reason": "노션에 없음(마감·발표 완료 추정)"})
+
+    total = len(items)
+    risk = bool(len(candidates) >= WISH_RISK_MIN_COUNT and total and
+                len(candidates) > total * WISH_RISK_SHARE)
+    summary = (f"위시 {total}개 · 노션 {len(rows)}행 · 삭제 후보 {len(candidates)}개"
+               f" / 보존 {len(kept)}개 · 확인 불가 {len(skipped)}개")
+    if not live:
+        summary += " · ⚠️ 모집 중 목록 0건(네트워크 확인)"
+    if risk:
+        summary += f" · ⚠️ 전체의 {round(len(candidates) * 100 / total)}% 라 한 번 더 확인이 필요합니다"
+    return {"ok": True, "wish_count": total, "notion_rows": len(rows), "live_count": len(live),
+            "candidates": candidates, "kept": kept, "skipped": skipped,
+            "token": wish_plan_token(candidates), "risk": risk, "summary": summary}
 
 
 def _ensure_default_address(page) -> str:

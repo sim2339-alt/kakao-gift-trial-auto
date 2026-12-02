@@ -15,6 +15,8 @@
 - 11부: 계정 전환 캐시 — 세션 파일이 바뀌면 새 쿠키 · 로그아웃 초기화 · 로그인 계정 닉네임 · 이미 신청 건수 검증
 - 12부: 카카오 닉네임 → 노션 담당자 열 자동 선택 — 매칭 점수 · 계정 변경 · 수동 선택 보호 검증
 - 13부: 계정 메모장(accounts.txt) · 로그인 아이디 미리 채우기 · 완료 알람(크롬 알림) 검증
+- 14부: 발표 완료 위시 정리 — 위시 목록 API·DOM 폴백 · 노션 차집합 · 안전장치 · 삭제(모의) 검증
+- 15부: 카카오 로그인 아이디 목록 추가·수정·삭제(accounts.txt 보존 저장) 검증
 """
 
 from __future__ import annotations
@@ -2349,7 +2351,7 @@ def test_nickname_columns():
 
 # --------------------- 13부: 계정 메모장 · 로그인 아이디 · 완료 알람
 def test_accounts_alarm():
-    print("[13/13] 계정 메모장(accounts.txt) · 로그인 아이디 미리 채우기 · 완료 알람 검증")
+    print("[13/15] 계정 메모장(accounts.txt) · 로그인 아이디 미리 채우기 · 완료 알람 검증")
     import web_ui
 
     # 1) 메모장 파싱 규칙 — 빈 줄·주석·'별명 | 아이디'·줄 끝 주석·중복
@@ -2481,40 +2483,70 @@ def test_accounts_alarm():
             if self.page.focus_error:
                 raise RuntimeError("focus 실패")
             self.page.focused.append(self.sel)
+            self.page.active = self.sel
 
         def evaluate(self, js):
+            if "activeElement" in js:            # 지금 키보드를 받는 요소인지 확인
+                return self.page.active == self.sel
             if self.page.dom_focus_error:
                 raise RuntimeError("evaluate 실패")
             self.page.focused.append(("dom", self.sel))
+            self.page.active = self.sel
+            return None
 
         def click(self, timeout=None):
             if self.page.click_error:
                 raise RuntimeError("click 실패")
             self.page.clicked.append(self.sel)
+            if not self.page.click_no_focus:      # 실제 클릭은 캐럿을 넣는다
+                self.page.active = self.sel
+
+        def scroll_into_view_if_needed(self, timeout=None):
+            self.page.scrolled.append(self.sel)
 
     class FillPage:
         def __init__(self, hidden=(), fill_error=False, appears_after=0,
-                     focus_error=False, dom_focus_error=False, click_error=False):
+                     focus_error=False, dom_focus_error=False, click_error=False,
+                     click_no_focus=False, password_after=0):
             self.hidden = set(hidden)
             self.fill_error = fill_error
             self.focus_error = focus_error
             self.dom_focus_error = dom_focus_error
             self.click_error = click_error
+            self.click_no_focus = click_no_focus
             self.filled = []
             self.focused = []
             self.clicked = []
+            self.scrolled = []
+            self.selector_waits = []
+            self.active = None
+            self.brought = 0
             self.waits = 0
             self.appears_after = appears_after
+            self.password_after = password_after
             if appears_after:
                 self.hidden = set(main.LOGIN_ID_SELECTORS)
+            if password_after:
+                self.hidden |= set(main.LOGIN_PASSWORD_SELECTORS)
 
         def locator(self, sel):
             return FillBox(self, sel)
+
+        def bring_to_front(self):
+            self.brought += 1
+
+        def wait_for_selector(self, sel, state=None, timeout=None):
+            self.selector_waits.append(sel)
+
+        def evaluate(self, js):
+            return None
 
         def wait_for_timeout(self, ms):
             self.waits += 1
             if self.appears_after and self.waits >= self.appears_after:
                 self.hidden = set()
+            if self.password_after and self.waits >= self.password_after:
+                self.hidden -= set(main.LOGIN_PASSWORD_SELECTORS)
 
     page = FillPage()
     ok_fill = main._fill_login_id(page, "  mom@kakao.com  ")
@@ -2525,7 +2557,7 @@ def test_accounts_alarm():
     check("아이디 채우기: 화면이 바뀌면 다음 셀렉터로 폴백", page.filled
           and page.filled[0][0] == main.LOGIN_ID_SELECTORS[2], str(page.filled))
     page = FillPage(fill_error=True)
-    ok_err = main._fill_login_id(page, "mom@kakao.com")
+    ok_err = main._fill_login_id(page, "mom@kakao.com", focus_wait_seconds=0.1)
     check("아이디 채우기: fill 실패해도 예외 없이 넘어간다", ok_err is False and page.filled == [])
     page = FillPage(hidden=main.LOGIN_ID_SELECTORS)
     ok_none = main._fill_login_id(page, "mom@kakao.com", wait_seconds=0.05)
@@ -2535,13 +2567,14 @@ def test_accounts_alarm():
     check("아이디 채우기: 화면이 늦게 떠도 다시 시도해 채운다", ok_late is True and len(page.filled) == 1, str(page.filled))
     page = FillPage()
     check("아이디 채우기: 아이디가 비면 아무것도 하지 않는다",
-          main._fill_login_id(page, "") is False and page.filled == [] and page.waits == 0)
+          main._fill_login_id(page, "") is False and page.filled == [] and page.waits == 0
+          and page.brought == 0)
     page = FillPage()
     main._fill_login_id(page, "pw-test")
     check("아이디 채우기: 비밀번호 칸은 건드리지 않는다",
           all("password" not in sel.lower() for sel, _ in page.filled), str(page.filled))
 
-    # 5-1) 비밀번호 칸 자동 포커스 — 마우스 없이 바로 키보드로
+    # 5-1) 비밀번호 칸 자동 포커스 — 주소창이 아니라 비밀번호 칸에 캐럿(2026-12 개선)
     check("비밀번호 포커스: 셀렉터 목록(name·#password--2·type·autocomplete)",
           main.LOGIN_PASSWORD_SELECTORS[:2] == ('input[name="password"]', 'input#password--2')
           and 'input[type="password"]' in main.LOGIN_PASSWORD_SELECTORS
@@ -2549,32 +2582,52 @@ def test_accounts_alarm():
           str(main.LOGIN_PASSWORD_SELECTORS))
     page = FillPage()
     main._fill_login_id(page, "mom@kakao.com")
-    check("비밀번호 포커스: 아이디를 채운 직후 비밀번호 칸으로 커서",
-          page.focused and page.focused[0] == main.LOGIN_PASSWORD_SELECTORS[0], str(page.focused))
+    check("비밀번호 포커스: 아이디를 채운 직후 비밀번호 칸을 실제로 클릭해 캐럿을 넣는다",
+          page.clicked[:1] == [main.LOGIN_PASSWORD_SELECTORS[0]]
+          and page.active == main.LOGIN_PASSWORD_SELECTORS[0], str(page.clicked) + " / " + str(page.active))
+    check("비밀번호 포커스: 새 크롬 창을 앞으로 가져와 웹 화면이 키보드를 받게 한다",
+          page.brought >= 1, str(page.brought))
+    check("비밀번호 포커스: 비밀번호 칸이 보일 때까지 기다린다(wait_for_selector)",
+          any("password" in sel for sel in page.selector_waits), str(page.selector_waits[:3]))
+    check("비밀번호 포커스: 칸을 화면 안으로 스크롤해 실제로 보이게 한다",
+          page.scrolled[:1] == [main.LOGIN_PASSWORD_SELECTORS[0]], str(page.scrolled[:3]))
     check("비밀번호 포커스: 비밀번호 값을 넣거나 제출하지 않는다",
           page.filled == [('input[name="loginId"]', "mom@kakao.com")], str(page.filled))
     page = FillPage(hidden={'input[name="password"]'})
     main._fill_login_id(page, "mom@kakao.com")
     check("비밀번호 포커스: 첫 셀렉터가 없으면 다음 셀렉터로 폴백",
-          page.focused and page.focused[0] == 'input#password--2', str(page.focused))
-    page = FillPage(focus_error=True)
+          page.clicked[:1] == ['input#password--2'] and page.active == 'input#password--2',
+          str(page.clicked))
+    page = FillPage(click_error=True)
     main._fill_login_id(page, "mom@kakao.com")
-    check("비밀번호 포커스: focus() 가 막히면 페이지 안에서 직접 focus()",
-          ("dom", 'input[name="password"]') in page.focused, str(page.focused))
-    page = FillPage(focus_error=True, dom_focus_error=True)
+    check("비밀번호 포커스: 클릭이 막히면 focus() 로 캐럿", page.focused[:1] == [main.LOGIN_PASSWORD_SELECTORS[0]]
+          and page.active == main.LOGIN_PASSWORD_SELECTORS[0], str(page.focused[:3]))
+    page = FillPage(click_error=True, focus_error=True)
     main._fill_login_id(page, "mom@kakao.com")
-    check("비밀번호 포커스: 둘 다 막히면 칸을 한 번 눌러 커서를 넣는다",
-          page.clicked == ['input[name="password"]'], str(page.clicked))
-    page = FillPage(focus_error=True, dom_focus_error=True, click_error=True)
-    ok_all_fail = main._fill_login_id(page, "mom@kakao.com")
+    check("비밀번호 포커스: 둘 다 막히면 페이지 안에서 직접 focus()",
+          ("dom", main.LOGIN_PASSWORD_SELECTORS[0]) in page.focused
+          and page.active == main.LOGIN_PASSWORD_SELECTORS[0], str(page.focused[:3]))
+    page = FillPage(click_no_focus=True)
+    main._fill_login_id(page, "mom@kakao.com")
+    check("비밀번호 포커스: 클릭해도 활성 요소가 아니면 focus() 로 한 번 더",
+          page.focused[:1] == [main.LOGIN_PASSWORD_SELECTORS[0]]
+          and page.active == main.LOGIN_PASSWORD_SELECTORS[0], str(page.focused[:3]))
+    page = FillPage(click_error=True, focus_error=True, dom_focus_error=True)
+    ok_all_fail = main._fill_login_id(page, "mom@kakao.com", focus_wait_seconds=0.15)
     check("비밀번호 포커스: 모두 실패해도 예외 없이 로그인 흐름은 계속",
           ok_all_fail is True and page.filled == [('input[name="loginId"]', "mom@kakao.com")], str(page.filled))
+    page = FillPage(password_after=2)
+    ok_pw_late = main._fill_login_id(page, "mom@kakao.com", focus_wait_seconds=2)
+    check("비밀번호 포커스: 비밀번호 칸이 늦게 떠도 다시 시도해 캐럿을 넣는다",
+          ok_pw_late is True and page.active in main.LOGIN_PASSWORD_SELECTORS, str(page.active))
     page = FillPage(hidden=main.LOGIN_PASSWORD_SELECTORS)
     check("비밀번호 포커스: 비밀번호 칸이 없으면 조용히 False",
-          main._focus_login_password(page) is False and page.focused == [])
+          main._focus_login_password(page, wait_seconds=0.1) is False
+          and page.focused == [] and page.clicked == [], str(page.focused))
     page = FillPage()
     main._fill_login_id(page, "")
-    check("비밀번호 포커스: 아이디가 없으면 포커스도 하지 않는다", page.focused == [], str(page.focused))
+    check("비밀번호 포커스: 아이디가 없으면 포커스도 하지 않는다", page.focused == [] and page.brought == 0,
+          str(page.focused))
 
     # 6) CLI 배선 — --login --login-id 가 run_login 으로 전달되는지
     saved_run_login = main.run_login
@@ -2690,6 +2743,424 @@ def test_accounts_alarm():
         tmp_http.unlink(missing_ok=True)
 
 
+# --------------------- 14부: 발표 완료 위시 정리 — 차집합 · 안전장치 · 위시 삭제
+class _WishApi:
+    """page.context.request 모사 — 위시 목록 GET(페이지)·위시 상태 GET·삭제 DELETE."""
+
+    def __init__(self, pages=None, delete_seq=None, keep_wished=False):
+        self.pages = list(pages or [])
+        self.calls = []
+        self.deleted = []
+        self.delete_seq = list(delete_seq or [])
+        self.keep_wished = keep_wished
+        self.wished = True
+
+    def get(self, url, headers=None, timeout=None):
+        self.calls.append(("GET", url))
+        if "/wishes/wish" in url:
+            return FakeApiResponse(200, {"wished": self.wished,
+                                         "visibleTo": "others" if self.wished else None})
+        if self.pages:
+            data = self.pages.pop(0)
+            return FakeApiResponse(200, data)
+        return FakeApiResponse(200, {"wishList": {"contents": [], "last": True}})
+
+    def delete(self, url, headers=None, timeout=None):
+        self.calls.append(("DELETE", url))
+        status = self.delete_seq.pop(0) if self.delete_seq else 200
+        if status in (200, 201, 202, 204) and not self.keep_wished:
+            self.wished = False
+            self.deleted.append(url)
+        return FakeApiResponse(status, {})
+
+
+class _WishPage:
+    """위시 조회에 필요한 page 최소 모사(세션 요청 + DOM 폴백)."""
+
+    def __init__(self, api, dom_items=None):
+        self.context = type("Ctx", (), {"request": api})()
+        self.dom_items = dom_items
+        self.goto_urls = []
+        self.waits = 0
+        self.mouse = type("Mouse", (), {"wheel": lambda self_, x, y: None})()
+
+    def goto(self, url, wait_until=None, timeout=None):
+        self.goto_urls.append(url)
+
+    def wait_for_timeout(self, ms):
+        self.waits += 1
+
+    def evaluate(self, js):
+        return list(self.dom_items or [])
+
+
+def _notion_rows(count=12, titles=None):
+    rows = []
+    for i in range(count):
+        title = (titles or {}).get(i, f"[테스트] 상품 {i}")
+        rows.append({"page_id": f"p{i}", "campaignId": f"c{i}", "title": title, "mark": ""})
+    return rows
+
+
+def test_wish_cleanup():
+    print("[14/15] 발표 완료 위시 정리 — 위시 조회 · 노션 차집합 · 안전장치 · 삭제 검증")
+    import web_ui
+
+    # 1) 응답 파싱 — product 중첩·평평한 형식·ID 없음
+    item = main._wish_product({"product": {"id": 101, "name": "딸기 800g",
+                                           "brand": {"name": "수플린"}, "price": {"sellingPrice": 9900}}})
+    check("위시 파싱: product 중첩 응답", item and item["productId"] == 101 and item["title"] == "딸기 800g"
+          and item["brand"] == "수플린" and item["url"].endswith("/product/101"), str(item))
+    flat = main._wish_product({"productId": 102, "productName": "우유 1L", "brandName": "서울우유"})
+    check("위시 파싱: 평평한 응답", flat and flat["productId"] == 102 and flat["title"] == "우유 1L", str(flat))
+    check("위시 파싱: 상품 ID 가 없으면 제외", main._wish_product({"product": {"name": "이름만"}}) is None)
+    check("위시 파싱: 이상한 ID 는 제외", main._wish_product({"productId": "abc"}) is None)
+
+    batch, cursor, last = main.parse_wish_page({
+        "wishList": {"contents": [{"product": {"id": 1, "name": "가"}}, {"product": {"id": 2, "name": "나"}}],
+                     "last": False}, "nextKey": "N1"})
+    check("위시 페이지: contents·nextKey·last 읽기",
+          len(batch) == 2 and cursor == "N1" and last is False, f"{batch} {cursor} {last}")
+    batch2, cursor2, last2 = main.parse_wish_page({"wishList": {"contents": [], "last": True}})
+    check("위시 페이지: 마지막 페이지", batch2 == [] and cursor2 is None and last2 is True)
+
+    # 2) 목록 조회 — 페이지 순회 · 중복 제거 · 401 · DOM 폴백
+    api = _WishApi(pages=[
+        {"wishList": {"contents": [{"product": {"id": 11, "name": "딸기"}},
+                                   {"product": {"id": 12, "name": "우유"}}], "last": False}, "nextKey": "P2"},
+        {"wishList": {"contents": [{"product": {"id": 12, "name": "우유"}},
+                                   {"productId": 13, "productName": "빵"}], "last": True}},
+    ])
+    items = main.fetch_wish_list(_WishPage(api))
+    urls = [u for (_m, u) in api.calls]
+    check("위시 조회: 페이지를 끝까지 읽고 중복 상품은 한 번만",
+          items is not None and [i["productId"] for i in items] == [11, 12, 13], str(items))
+    check("위시 조회: 첫 페이지는 size, 다음은 nextKey",
+          "size=50" in urls[0] and "nextKey=P2" in urls[1], str(urls[:2]))
+
+    class _Unauthorized:
+        def get(self, url, headers=None, timeout=None):
+            return FakeApiResponse(401, {})
+    try:
+        main.fetch_wish_list(_WishPage(_Unauthorized()))
+        raised = False
+    except main.LoginRequired:
+        raised = True
+    check("위시 조회: 401 은 LoginRequired", raised)
+
+    class _Broken:
+        def get(self, url, headers=None, timeout=None):
+            return FakeApiResponse(404, {})
+    dom_page = _WishPage(_Broken(), dom_items=[{"productId": 21, "title": "화면 상품"}])
+    dom_items = main.fetch_wish_list(dom_page)
+    check("위시 조회: API 가 막히면 화면 DOM 으로 폴백", dom_items and dom_items[0]["productId"] == 21,
+          str(dom_items))
+    check("위시 조회: DOM 폴백은 위시 화면을 연다", dom_page.goto_urls == [main.WISH_LIST_REFERER] * 1,
+          str(dom_page.goto_urls))
+
+    class _Partial:
+        def __init__(self):
+            self.n = 0
+
+        def get(self, url, headers=None, timeout=None):
+            self.n += 1
+            if self.n == 1:
+                return FakeApiResponse(200, {"wishList": {"contents": [{"product": {"id": 31, "name": "첫"}}],
+                                                          "last": False}, "nextKey": "P2"})
+            return FakeApiResponse(500, {})
+    check("위시 조회: 중간 페이지 실패면 일부만으로 판단하지 않는다(None)",
+          main.fetch_wish_list(_WishPage(_Partial())) is None)
+
+    # 3) 삭제 — 200+반영 확인 · 백업 주소 · 401 · 미반영
+    api = _WishApi(delete_seq=[200])
+    res = main.wish_remove(_WishPage(api), 11)
+    check("위시 삭제: DELETE 성공 + 위시 아님 확인", res["ok"] is True and res.get("verified") is True
+          and "/a/v1/items/11/wishes/wish" in res.get("url", ""), str(res))
+    check("위시 삭제: 삭제 뒤 위시 상태를 다시 읽어 확인",
+          any("/wishes/wish" in u and m == "GET" for m, u in api.calls), str(api.calls))
+
+    class _Del401:
+        def delete(self, url, headers=None, timeout=None):
+            return FakeApiResponse(401, {})
+
+        def get(self, url, headers=None, timeout=None):
+            return FakeApiResponse(200, {"wished": True})
+    try:
+        main.wish_remove(type("P", (), {"context": type("C", (), {"request": _Del401()})()})(), 11)
+        raised = False
+    except main.LoginRequired:
+        raised = True
+    check("위시 삭제: 401 은 LoginRequired", raised)
+
+    api = _WishApi(delete_seq=[404, 200])
+    res = main.wish_remove(_WishPage(api), 11)
+    check("위시 삭제: 주소가 404 면 다음 후보 주소로",
+          res["ok"] is True and sum(1 for m, _u in api.calls if m == "DELETE") == 2, str(res))
+
+    api = _WishApi(delete_seq=[200, 200, 200], keep_wished=True)
+    res = main.wish_remove(_WishPage(api), 11)
+    check("위시 삭제: 서버가 아직 위시면 성공으로 보지 않는다", res["ok"] is False and res.get("error"),
+          str(res))
+    check("위시 삭제: 상품 ID 가 잘못되면 요청하지 않는다", main.wish_remove(_WishPage(_WishApi()), "x")["ok"] is False)
+
+    # 4) 차집합 계획 — 노션·모집 중은 보존, 나머지만 후보
+    rows = _notion_rows(12, {0: "[수플린] 딸기 800g", 1: "우유 1L", 2: "식빵 세트"})
+    live = [{"campaignId": "c0", "productId": 11, "campaignTitle": "딸기 800g"},
+            {"campaignId": "c-live", "productId": 99, "campaignTitle": "신규 과자"}]
+    wish = [
+        {"productId": 11, "title": "완전 다른 이름"},      # 상품 ID 로 노션 일치
+        {"productId": 12, "title": "우유 1L"},             # 상품명으로 노션 일치
+        {"productId": 13, "title": "식빵 세트"},           # 상품명으로 노션 일치
+        {"productId": 99, "title": "신규 과자"},           # 모집 중 → 보존
+        {"productId": 77, "title": "지난 캠페인 선물"},    # 후보
+        {"productId": 78, "title": "끝난 체험단 상품"},    # 후보
+        {"productId": 79, "title": ""},                    # 상품명 없음 → 보류
+        {"productId": 77, "title": "지난 캠페인 선물"},    # 중복 → 한 번만
+    ]
+    plan = main.wish_cleanup_plan(wish, rows, live)
+    cand_ids = sorted(c["productId"] for c in plan["candidates"])
+    check("위시 계획: 노션에 없는 품목만 삭제 후보", plan["ok"] is True and cand_ids == [77, 78], str(cand_ids))
+    check("위시 계획: 노션(상품 ID)에 있으면 보존",
+          any(k["productId"] == 11 and "노션" in k["reason"] for k in plan["kept"]), str(plan["kept"][:2]))
+    check("위시 계획: 노션(상품명)에 있으면 보존",
+          any(k["productId"] == 12 for k in plan["kept"]), str(plan["kept"]))
+    check("위시 계획: 모집 중인 신규 체험단은 보존",
+          any(k["productId"] == 99 and "모집 중" in k["reason"] for k in plan["kept"]), str(plan["kept"]))
+    check("위시 계획: 상품명을 못 읽은 항목은 지우지 않고 보류",
+          [s["productId"] for s in plan["skipped"]] == [79], str(plan["skipped"]))
+    check("위시 계획: 중복 상품은 한 번만", plan["wish_count"] == 7, str(plan["wish_count"]))
+    check("위시 계획: 요약에 건수", "삭제 후보 2개" in plan["summary"] and "노션 12행" in plan["summary"],
+          plan["summary"])
+
+    # 5) 안전장치 — 노션 조회 실패 · 0건/소수건 · 링크 없음 · 위험 비율
+    guard = main.wish_cleanup_plan(wish, None, live)
+    check("안전장치: 노션 조회 실패면 진행하지 않는다", guard["ok"] is False and "노션" in guard["error"],
+          str(guard))
+    guard = main.wish_cleanup_plan(wish, rows[:3], live)
+    check("안전장치: 노션 행이 기준(10건) 미만이면 진행하지 않는다",
+          guard["ok"] is False and "안전 기준" in guard["error"], str(guard))
+    no_link_rows = [{"page_id": f"p{i}", "campaignId": "", "title": f"상품 {i}", "mark": ""} for i in range(12)]
+    guard = main.wish_cleanup_plan(wish, no_link_rows, live)
+    check("안전장치: 행은 있지만 캠페인 링크가 하나도 없으면 진행하지 않는다",
+          guard["ok"] is False and "캠페인" in guard["error"], str(guard))
+    many = [{"productId": 100 + i, "title": f"끝난 상품 {i}"} for i in range(6)] + [{"productId": 13, "title": "식빵 세트"}]
+    risky = main.wish_cleanup_plan(many, rows, [])
+    check("안전장치: 후보가 대부분(80% 초과)이면 위험 표시", risky["ok"] is True and risky["risk"] is True,
+          str(risky["summary"]))
+    check("안전장치: 위험 표시는 확정 전 한 번 더 확인하게 한다(토큰 유지)",
+          risky["token"] and "확인" in risky["summary"], risky["summary"])
+
+    # 6) 토큰 — 후보가 같으면 같고, 바뀌면 달라진다
+    p1 = main.wish_cleanup_plan(wish, rows, live)
+    p2 = main.wish_cleanup_plan(list(reversed(wish)), rows, live)
+    p3 = main.wish_cleanup_plan(wish + [{"productId": 88, "title": "새로 끝난 상품"}], rows, live)
+    check("토큰: 같은 후보면 같다", p1["token"] == p2["token"], f"{p1['token']} / {p2['token']}")
+    check("토큰: 후보가 바뀌면 달라진다", p1["token"] != p3["token"], f"{p1['token']} / {p3['token']}")
+    check("토큰: 빈 후보의 지문", main.wish_plan_token([]) == main.wish_plan_token([]) and main.wish_plan_token([]))
+
+    # 7) 웹 조각 — 미리보기 → 확정(토큰) → 삭제, 목록이 바뀌면 거부
+    items = [{"productId": 11, "title": "완전 다른 이름", "brand": "", "url": ""},
+             {"productId": 77, "title": "지난 캠페인 선물", "brand": "", "url": ""},
+             {"productId": 78, "title": "끝난 체험단 상품", "brand": "", "url": ""}]
+    saved = {"_open": web_ui._open_wish_browser, "fetch": main.fetch_wish_list,
+             "cfg": main.load_notion_config, "rows": main.notion_rows,
+             "live": main.collect_campaigns, "remove": main.wish_remove}
+    state = {"items": list(items), "removed": []}
+
+    @contextlib.contextmanager
+    def fake_browser():
+        yield _WishPage(_WishApi(delete_seq=[200, 200, 200]))
+
+    web_ui._open_wish_browser = fake_browser
+    main.fetch_wish_list = lambda page, max_pages=30: list(state["items"])
+    main.load_notion_config = lambda *a, **k: {"token": "ntn_x", "db_id": "db", "column": "메인.엽"}
+    main.notion_rows = lambda cfg, transport=None: _notion_rows(12, {0: "[수프] 완전 다른 이름",
+                                                                    1: "우유 1L", 2: "식빵 세트"})
+    main.collect_campaigns = lambda pages=30: list(live)
+    main.wish_remove = lambda page, pid: (state["removed"].append(pid) or {"ok": True, "verified": True})
+    try:
+        web_ui.reset_state()
+        prev = web_ui.wish_preview()
+        st = web_ui.wish_status(0)
+        check("웹: 미리보기는 지우지 않고 후보만 보여 준다",
+              prev["ok"] is True and st["plan"]["candidates"] and not state["removed"], str(st["result"]))
+        check("웹: 미리보기 결과에 토큰·요약·후보가 실린다",
+              bool(st["plan"]["token"]) and "삭제 후보" in st["plan"]["summary"]
+              and st["result"]["kind"] == "preview", str(st["result"]))
+        bad = web_ui.wish_cleanup("wrong-token")
+        check("웹: 잘못된 토큰으로는 삭제하지 않는다", bad["ok"] is False and not state["removed"], str(bad))
+        res = web_ui.wish_cleanup(prev["plan"]["token"])
+        check("웹: 미리보기 그대로면 후보만 삭제", res["ok"] is True and sorted(state["removed"]) == [77, 78],
+              str(state["removed"]))
+        st2 = web_ui.wish_status(0)
+        check("웹: 삭제 건수·결과를 화면에 전달",
+              st2["result"]["kind"] == "cleanup" and st2["result"]["deleted"] == 2, str(st2["result"]))
+
+        # 목록이 미리보기 뒤에 바뀌면 지우지 않는다
+        state["removed"].clear()
+        web_ui.reset_state()
+        state["items"] = list(items)
+        prev = web_ui.wish_preview()
+        state["items"] = list(items) + [{"productId": 88, "title": "새로 끝난 상품", "brand": "", "url": ""}]
+        changed = web_ui.wish_cleanup(prev["plan"]["token"])
+        check("웹: 미리보기 뒤 위시 목록이 바뀌면 다시 확인하게 한다",
+              changed["ok"] is False and not state["removed"] and "달라졌" in changed["error"], str(changed))
+
+        # 위험 비율이면 확인 문구 '삭제' 필요
+        state["items"] = [{"productId": 100 + i, "title": f"끝난 상품 {i}", "brand": "", "url": ""} for i in range(6)]
+        state["removed"].clear()
+        web_ui.reset_state()
+        risky_prev = web_ui.wish_preview()
+        check("웹: 위험 비율 미리보기 표시", risky_prev["ok"] is True and risky_prev["plan"]["risk"] is True,
+              str(risky_prev.get("plan", {}).get("summary")))
+        need_confirm = web_ui.wish_cleanup(risky_prev["plan"]["token"])
+        check("웹: 위험 비율이면 확인 문구 없이는 삭제하지 않는다",
+              need_confirm["ok"] is False and not state["removed"] and "확인 문구" in need_confirm["error"],
+              str(need_confirm))
+        done = web_ui.wish_cleanup(risky_prev["plan"]["token"], "삭제")
+        check("웹: 확인 문구 '삭제'를 받으면 진행", done["ok"] is True and len(state["removed"]) == 6,
+              str(state["removed"]))
+
+        # 노션 설정 없음 → 안전하게 멈춤
+        web_ui.reset_state()
+        main.load_notion_config = lambda *a, **k: None
+        no_cfg = web_ui.wish_preview()
+        check("웹: 노션 설정이 없으면 지우지 않고 멈춘 추", no_cfg["ok"] is False and "노션" in no_cfg["error"],
+              str(no_cfg))
+    finally:
+        web_ui._open_wish_browser = saved["_open"]
+        main.fetch_wish_list = saved["fetch"]
+        main.load_notion_config = saved["cfg"]
+        main.notion_rows = saved["rows"]
+        main.collect_campaigns = saved["live"]
+        main.wish_remove = saved["remove"]
+        web_ui.reset_state()
+
+    # 8) 화면 — 버튼·목록·상태 API
+    html = web_ui.PAGE_HTML
+    check("웹 화면: 발표 완료 위시 정리 버튼", 'id="btnWishPreview"' in html and "발표 완료 위시 정리" in html)
+    check("웹 화면: 미리보기 뒤에만 누를 수 있는 삭제 버튼",
+          'id="btnWishConfirm"' in html and "선택 항목 위시에서 삭제" in html and "disabled" in html)
+    check("웹 화면: 삭제 전 확인 대화상자", 'confirm(`위시에서' in html and "되돌릴 수 없습니다" in html)
+    check("웹 화면: 위험 비율이면 '삭제' 입력 요구", 'prompt("삭제 후보가' in html and "confirmText" in html)
+    check("웹 화면: 위시 정리 상태·로그 API 연결",
+          "/api/wish-preview" in html and "/api/wish-cleanup" in html and "/api/wish-status" in html)
+
+
+# --------------------- 15부: 카카오 로그인 아이디 목록 추가·수정·삭제
+def test_account_crud():
+    print("[15/15] 카카오 로그인 아이디 목록 추가·수정·삭제 검증")
+    import web_ui
+
+    tmp_dir = ROOT / "logs"
+    tmp_dir.mkdir(exist_ok=True)
+    tmp = tmp_dir / "_accounts_crud.txt"
+    saved_path = web_ui.ACCOUNTS_FILE
+    web_ui.ACCOUNTS_FILE = str(tmp)
+    tmp.unlink(missing_ok=True)
+    seed = "# 카카오 로그인 아이디\n나 | me@kakao.com\nmom@kakao.com   # 엄마\n"
+    tmp.write_bytes(seed.encode("utf-8"))
+    try:
+        # 1) 줄 지도 — 주석·빈 줄 제외, 수정·삭제할 줄 번호
+        with open(tmp, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        rows = web_ui._account_line_map(text)
+        check("아이디 관리: 줄 지도가 주석·빈 줄을 건너뛴다",
+              [r["account"] for r in rows] == ["me@kakao.com", "mom@kakao.com"]
+              and [r["index"] for r in rows] == [1, 2], str(rows))
+
+        # 2) 추가
+        r = web_ui.add_account("아빠", "dad@kakao.com")
+        check("아이디 관리: 추가", r["ok"] is True and r["action"] == "add" and r["count"] == 3
+              and any(a == {"label": "아빠", "account": "dad@kakao.com"} for a in r["accounts"]), str(r.get("accounts")))
+        check("아이디 관리: 추가해도 주석 줄은 그대로",
+              "# 카카오 로그인 아이디" in tmp.read_text(encoding="utf-8-sig"))
+        r = web_ui.add_account("", "dad@kakao.com")
+        check("아이디 관리: 같은 아이디는 두 번 추가하지 않는다",
+              r["ok"] is False and "이미" in r["error"], str(r))
+        r = web_ui.add_account("별명", "")
+        check("아이디 관리: 빈 아이디는 거부", r["ok"] is False and "입력" in r["error"], str(r))
+        r = web_ui.add_account("별명", "a|b")
+        check("아이디 관리: '|' 가 든 아이디는 거부", r["ok"] is False and "|" in r["error"], str(r))
+        r = web_ui.add_account("x" * 80, "long@kakao.com")
+        check("아이디 관리: 표시명은 40자로 자른다", r["ok"] is True
+              and any(len(a["label"]) == 40 for a in r["accounts"] if a["account"] == "long@kakao.com"), str(r.get("accounts")))
+        web_ui.delete_account("long@kakao.com")
+
+        # 3) 수정 — 줄 순서·다른 줄 보존
+        r = web_ui.update_account("mom@kakao.com", "엄마", "mom2@kakao.com")
+        check("아이디 관리: 수정", r["ok"] is True and r["action"] == "update"
+              and any(a == {"label": "엄마", "account": "mom2@kakao.com"} for a in r["accounts"]), str(r.get("accounts")))
+        check("아이디 관리: 수정해도 다른 아이디·주석은 그대로",
+              "me@kakao.com" in tmp.read_text(encoding="utf-8-sig")
+              and "# 카카오 로그인 아이디" in tmp.read_text(encoding="utf-8-sig"))
+        r = web_ui.update_account("mom2@kakao.com", "엄마", "me@kakao.com")
+        check("아이디 관리: 이미 있는 아이디로는 바꾸지 않는다", r["ok"] is False and "이미" in r["error"], str(r))
+        r = web_ui.update_account("없는@kakao.com", "x", "y@kakao.com")
+        check("아이디 관리: 없는 아이디 수정은 사유와 함께 거부", r["ok"] is False and "찾지 못했", str(r))
+        r = web_ui.update_account("", "x", "y@kakao.com")
+        check("아이디 관리: 수정 대상이 비면 거부", r["ok"] is False)
+
+        # 4) 삭제 — 그 줄만 지운다
+        before = tmp.read_text(encoding="utf-8-sig")
+        r = web_ui.delete_account("dad@kakao.com")
+        after = tmp.read_text(encoding="utf-8-sig")
+        check("아이디 관리: 삭제", r["ok"] is True and r["action"] == "delete" and r["count"] == 2, str(r))
+        check("아이디 관리: 삭제는 그 줄만 지우고 나머지는 그대로",
+              "dad@kakao.com" not in after and "me@kakao.com" in after
+              and "# 카카오 로그인 아이디" in after and len(after.splitlines()) == len(before.splitlines()) - 1,
+              repr(after))
+        r = web_ui.delete_account("dad@kakao.com")
+        check("아이디 관리: 없는 아이디 삭제는 사유와 함께 거부", r["ok"] is False and "찾지 못했", str(r))
+        check("아이디 관리: 저장은 윈도우 메모장 호환 CRLF", b"\r\n" in tmp.read_bytes())
+
+        # 5) 화면 — 관리 팝업·버튼·API
+        html = web_ui.PAGE_HTML
+        check("웹 화면: 아이디 관리 팝업·목록·추가/수정/삭제 버튼",
+              'id="acctModal"' in html and 'id="acctModalList"' in html and 'id="btnAcctSave"' in html
+              and 'id="btnAcctCancelEdit"' in html and 'id="btnAcctClose"' in html, "")
+        check("웹 화면: 계정 카드·로그인 팝업에서 관리 팝업 열기",
+              'id="btnManageAccounts"' in html and 'id="btnLoginManage"' in html and "openAcctModal" in html, "")
+        check("웹 화면: 각 항목에 수정·삭제 버튼(data-edit·data-del)",
+              'data-edit=' in html and 'data-del=' in html and "deleteAcct" in html and "editAcct" in html, "")
+        check("웹 화면: 추가·수정·삭제 API 연결",
+              "/api/accounts-add" in html and "/api/accounts-update" in html and "/api/accounts-delete" in html, "")
+
+        # 6) HTTP — 실제 서버로 추가·수정·삭제
+        web_ui.reset_state()
+        httpd = web_ui.make_server("127.0.0.1", 0)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def post(path, payload):
+            req = urllib.request.Request(base + path,
+                                         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            return json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8"))
+        try:
+            added = post("/api/accounts-add", {"label": "동생", "account": "sis@kakao.com"})
+            check("웹: POST /api/accounts-add", added.get("ok") is True and added.get("count") == 3, str(added)[:120])
+            updated = post("/api/accounts-update", {"original": "sis@kakao.com", "label": "동생2",
+                                                    "account": "sis2@kakao.com"})
+            check("웹: POST /api/accounts-update", updated.get("ok") is True
+                  and any(a["account"] == "sis2@kakao.com" for a in updated.get("accounts") or []), str(updated)[:120])
+            deleted = post("/api/accounts-delete", {"account": "sis2@kakao.com"})
+            check("웹: POST /api/accounts-delete", deleted.get("ok") is True and deleted.get("count") == 2, str(deleted)[:120])
+            listed = json.loads(urllib.request.urlopen(base + "/api/accounts", timeout=10).read().decode("utf-8"))
+            check("웹: 관리 뒤 목록이 바로 반영", [a["account"] for a in listed["accounts"]] == ["me@kakao.com", "mom2@kakao.com"],
+                  str(listed.get("accounts")))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            th.join(timeout=3)
+    finally:
+        tmp.unlink(missing_ok=True)
+        web_ui.ACCOUNTS_FILE = saved_path
+        web_ui.reset_state()
+
+
 if __name__ == "__main__":
     test_filter()
     test_apply_flow()
@@ -2704,6 +3175,8 @@ if __name__ == "__main__":
     test_session_cache()
     test_nickname_columns()
     test_accounts_alarm()
+    test_wish_cleanup()
+    test_account_crud()
     cleanup()
     print()
     if FAILS:
