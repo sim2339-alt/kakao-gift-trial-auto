@@ -997,7 +997,7 @@ def test_web():
         "main": main.main,
         "secret": main.NOTION_SECRET_FILE,
     }
-    flt = main.load_filter()
+    main.load_filter()
 
     def live_item(cid, title, cats):
         it = build_item(title, cats)
@@ -1766,7 +1766,7 @@ def test_column_discovery():
         tmp.unlink(missing_ok=True)
         main._notion_http = StrictNotionStub()
         buf = io.StringIO()
-        with use_input(["ntn_setup_url", NOTION_URL, ""]) as fake:
+        with use_input(["ntn_setup_url", NOTION_URL, ""]):
             with contextlib.redirect_stdout(buf):
                 cfg = main.setup_notion(path=str(tmp))
         saved_file = json.loads(tmp.read_text(encoding="utf-8")) if tmp.is_file() else {}

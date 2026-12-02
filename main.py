@@ -1690,8 +1690,7 @@ def _launch(p, headless: bool, mode: str = "mobile"):
     mode="desktop": 로그인용. gift 의 로그인 분기가 모바일 UA 에서는 '카카오톡 앱으로 열기'로 빠지므로
                     로그인만은 데스크톱 UA 로 진행한다(쿠키는 UA 와 무관하게 같은 프로필에 저장된다).
     """
-    from playwright.sync_api import sync_playwright  # noqa: F401  (문서화용)
-
+    # playwright.sync_api.sync_playwright 로 연 브라우저(p)를 넘겨받는다(문서화용 주석).
     if mode == "desktop":
         opts = {"user_agent": DESKTOP_UA, "viewport": dict(DESKTOP_VIEWPORT)}
     else:
