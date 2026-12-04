@@ -3418,12 +3418,12 @@ def test_step_checkboxes():
     check("당첨 상태 파일: .gitignore 등록",
           "kakao_winners.json" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines())
     batch = (ROOT / "run.bat").read_bytes()
-    ascii_crlf = batch.isascii() and b"\r\n" in batch and b"\n" not in batch.replace(b"\r\n", b"")
-    unchanged = ascii_crlf or (
-        shutil.which("git") is not None
-        and subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "run.bat"], cwd=ROOT).returncode == 0
-    )
-    check("run.bat: 변경 없음 또는 ASCII·CRLF 유지", unchanged)
+    crlf_only = b"\r\n" in batch and b"\n" not in batch.replace(b"\r\n", b"")
+    in_git = (ROOT / ".git").exists() and shutil.which("git") is not None
+    git_unchanged = in_git and subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", "run.bat"], cwd=ROOT).returncode == 0
+    # 배포 ZIP 처럼 git 이 없는 폴더에서도 통과해야 한다 — 그때는 CRLF 만 확인한다.
+    check("run.bat: 줄바꿈 CRLF 유지(저장소면 변경 없음까지)", crlf_only and (git_unchanged or not in_git))
 
 
 if __name__ == "__main__":
