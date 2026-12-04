@@ -2997,9 +2997,14 @@ def winner_check(page, *, summaries: list[str] | None = None) -> dict:
         state = json.loads(state_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         state = {"winners": {}}
+    except ValueError:
+        # 손상된 기록 파일 때문에 당첨 확인 전체를 막지 않는다 — 새 기록으로 다시 시작한다.
+        print("[경고] 당첨 기록 파일(kakao_winners.json)을 읽지 못해 새로 시작합니다.")
+        state = {"winners": {}}
     winners = state.get("winners") if isinstance(state, dict) else None
     if not isinstance(winners, dict):
-        raise ValueError("당첨 기록 파일에서 winners 항목을 읽을 수 없습니다.")
+        print("[경고] 당첨 기록 파일(kakao_winners.json)의 winners 항목이 올바르지 않아 새로 시작합니다.")
+        winners = {}
 
     now = datetime.now(timezone(timedelta(hours=9)))
     checked_at = now.isoformat(timespec="seconds")
@@ -3046,8 +3051,11 @@ def winner_check(page, *, summaries: list[str] | None = None) -> dict:
     if counts["unknown"]:
         summary += f" · 확인 불가 {counts['unknown']}건"
     _print_step_summary(summary, summaries)
-    for message in messages:
+    # 당첨이 한꺼번에 많이 잡혀도 로그가 넘치지 않게 앞의 20건만 보여 준다.
+    for message in messages[:20]:
         print(message)
+    if len(messages) > 20:
+        print(f"[당첨] 표시하지 않은 알림 {len(messages) - 20}건은 아래 CSV 에서 확인하세요.")
     print(f"[당첨] 결과 파일: {path}")
     return {"ok": True, "total": len(rows), **counts, "new": new_count, "path": path}
 
