@@ -33,7 +33,7 @@ from pathlib import Path
 
 import main
 
-APP_VERSION = "2.9"
+APP_VERSION = "3.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 LOG_MAX = 4000          # 로그 창에 보관할 최대 줄 수
@@ -1257,7 +1257,15 @@ def preview(mode: str = "notion", limit=main.LIMIT_DEFAULT, column: str | None =
 def build_argv(payload: dict) -> list:
     mode = "notion" if (payload.get("mode") or "notion") == "notion" else "list"
     remember_column(payload.get("column"))   # 고른 열을 기억(다음 실행 기본값)
-    argv = []
+    steps = payload.get("steps")
+    if isinstance(steps, dict):
+        selected = [step for step in main.STEPS if steps.get(step)]
+    elif isinstance(steps, list):
+        selected = [step for step in main.STEPS if step in steps]
+    else:
+        selected = main.STEPS
+    # main.parse_steps는 빈 문자열을 기본값으로 읽고 "none"을 빈 단계 목록으로 읽는다.
+    argv = ["--steps", ",".join(selected) or "none"]
     if mode == "notion":
         argv.append("--notion-pending")
         if payload.get("notion_all"):
@@ -1289,6 +1297,12 @@ def _parse_summary(lines: list) -> dict:
         m = re.search(r"노션 기록: (\d+)건 성공 / (\d+)건 실패", line)
         if m:
             out["notion"] = [int(m.group(1)), int(m.group(2))]
+        m = re.search(r"\[위시\] 정리 끝 — 삭제 (\d+)건 / 실패 (\d+)건", line)
+        if m:
+            out["wish"] = [int(m.group(1)), int(m.group(2))]
+        m = re.search(r"\[당첨\] 신청 .* 당첨 (\d+)건\(새 당첨 (\d+)건\)", line)
+        if m:
+            out["win"] = [int(m.group(1)), int(m.group(2))]
     return out
 
 
@@ -1759,6 +1773,12 @@ PAGE_HTML = r"""<!DOCTYPE html>
   <section class="card">
     <h2>실행 설정</h2>
     <div class="row">
+      <label class="check"><input type="checkbox" id="stepApply" checked>① 체험단 응모</label>
+      <label class="check"><input type="checkbox" id="stepWish" checked>② 위시리스트 해제</label>
+      <label class="check"><input type="checkbox" id="stepWin" checked>③ 당첨 확인</label>
+    </div>
+    <p class="hint">체크한 단계만 위 순서대로 한 번에 실행합니다. 응모는 후보 목록을 불러온 뒤 실행하세요.</p>
+    <div class="row" id="applySettings">
       <div class="seg" id="modeSeg">
         <button data-mode="notion" class="on">노션 미체크 목록 (신청 안 한 것만)</button>
         <button data-mode="list">카카오 전체 중 신청 안 한 것 (인기순 등)</button>
@@ -1832,6 +1852,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <div><span>스킵</span><b id="sSkip">0</b></div>
       <div><span>실패</span><b id="sFail">0</b></div>
       <div><span>노션 기록</span><b id="sNotion">0</b></div>
+      <div><span>위시 삭제</span><b id="sWish">–</b></div>
+      <div><span>당첨</span><b id="sWin">–</b></div>
     </div>
   </section>
 
@@ -1844,6 +1866,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     </div>
     <p class="hint">노션 현황표에 <b>없는</b> 위시 = 이미 마감·발표가 끝나 노션에서 지워진 품목입니다. 먼저 <b>[🧹 발표 완료 위시 정리]</b>로 <b>조회만</b> 하고 목록을 확인한 뒤 [선택 항목 위시에서 삭제]를 눌러야 실제로 지웁니다. 노션 조회가 실패하거나 행이 너무 적으면 안전을 위해 멈춥니다. 지금 모집 중인 체험단(노션에 아직 안 적힌 신규 상품)은 지우지 않고 보존합니다.</p>
     <div class="banner" id="wishBanner"></div>
+    <p class="hint">실행 설정에서 위시리스트 해제를 체크하면 확인 없이 자동 삭제합니다. [🧹 발표 완료 위시 정리] 버튼으로는 미리보기 후 삭제할 수 있습니다.</p>
     <div class="summary" id="wishSummary" style="display:none"></div>
     <div class="tbl-wrap empty" id="wishTblWrap">
       <table>
@@ -2252,6 +2275,8 @@ function notifyDone(summary, stopped){
   const ok = Number(s.ok || 0), skip = Number(s.skip || 0), fail = Number(s.fail || 0);
   const parts = [`성공 ${ok}건`, `스킵(이미 신청 등) ${skip}건`, `실패·불확실 ${fail}건`];
   if(Array.isArray(s.notion)) parts.push(`노션 기록 ${s.notion[0]}건`);
+  if(Array.isArray(s.wish)) parts.push(`위시 삭제 ${s.wish[0]}건`);
+  if(Array.isArray(s.win)) parts.push(`당첨 ${s.win[0]}건(새 당첨 ${s.win[1]}건)`);
   if(stopped) parts.push("사용자가 중단");
   if(s.rc !== undefined && s.rc !== null && s.rc !== 0 && !stopped) parts.push(`종료 코드 ${s.rc}`);
   const title = (s.rc === 0 && !stopped) ? "카카오 체험단 신청 완료" : "카카오 체험단 작업 종료";
@@ -2383,8 +2408,17 @@ async function loadPreview(){
 
 /* ── 실행 ───────────────────────────────────────────── */
 async function startRun(){
+  const steps = {
+    apply: $("stepApply").checked,
+    wish: $("stepWish").checked,
+    win: $("stepWin").checked
+  };
+  if(!Object.values(steps).some(Boolean)){
+    banner($("runBanner"), "실행할 단계를 하나 이상 체크해 주세요.", "err");
+    return;
+  }
   const r = await api("/api/start", {
-    mode, limit: limitVal(), column: $("column").value || null,
+    steps, mode, limit: limitVal(), column: $("column").value || null,
     sort: $("sort").value, include_unknown: $("unknown").checked, notion_all: $("notionAll").checked,
     skip_wishlist: !$("wish").checked,
     delay_min: Number($("delayMin").value || 5), delay_max: Number($("delayMax").value || 7)
@@ -2408,6 +2442,8 @@ function showSummary(s){
   $("sSkip").textContent = s.skip ?? 0;
   $("sFail").textContent = s.fail ?? 0;
   $("sNotion").textContent = Array.isArray(s.notion) ? s.notion[0] : 0;
+  $("sWish").textContent = s.wish?.[0] ?? "–";
+  $("sWin").textContent = s.win?.[0] ?? "–";
 }
 
 async function refreshLog(){
@@ -2542,6 +2578,19 @@ $("limitChips").addEventListener("click", (e) => {
 });
 $("limit").addEventListener("input", syncLimitChips);
 $("btnPreview").onclick = loadPreview;
+function syncApplySettings(){
+  $("applySettings").style.opacity = $("stepApply").checked ? "" : "0.5";
+}
+for(const id of ["stepApply", "stepWish", "stepWin"]){
+  const checkbox = $(id);
+  const key = "kt" + id[0].toUpperCase() + id.slice(1);
+  checkbox.checked = lsGet(key, "1") === "1";
+  checkbox.onchange = () => {
+    lsSet(key, checkbox.checked ? "1" : "0");
+    syncApplySettings();
+  };
+}
+syncApplySettings();
 $("btnStart").onclick = startRun;
 $("btnStop").onclick = stopRun;
 $("btnLogin").onclick = openLoginFlow;

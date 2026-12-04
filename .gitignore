@@ -2,6 +2,7 @@
 kakao_profile/
 # 로그인 세션 백업(storage_state) — 절대 공유/커밋 금지
 kakao_state.json
+kakao_winners.json
 
 # 실행 결과물
 logs/

@@ -38,11 +38,12 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -51,6 +52,10 @@ from pathlib import Path
 BASE = "https://gift.kakao.com"
 LIST_API = BASE + "/a/partner-trial/api/v1/trial-campaigns"
 HISTORY_API = BASE + "/a/partner-trial/api/v1/trial-campaigns/apply"
+APPLY_HISTORY_REFERER = BASE + "/giftbox/trial-campaign?tab=applied"
+STEPS = ("apply", "wish", "win")
+STEP_LABELS = {"apply": "체험단 응모", "wish": "위시리스트 해제", "win": "당첨 확인"}
+WINNER_STATE_FILE = "kakao_winners.json"
 APPLY_API_PATH = "/a/partner-trial/api/v1/trial-campaigns/apply"
 DETAIL_PAGE = BASE + "/giftbox/trial-campaign/{cid}"
 APPLY_PAGE = BASE + "/giftbox/trial-campaign/{cid}/apply"
@@ -1150,6 +1155,26 @@ def select_notion_targets(rows: list, live_items: list, applied: set | None = No
     _sort_items(held, sort_mode)
     stat["targets"] = len(picked)
     return picked, held, stat
+
+
+def parse_steps(raw) -> list[str]:
+    value = (raw or "").strip().lower()
+    if value in ("none", "없음"):
+        return []
+    tokens = re.findall(r"[^,\s]+", value)
+    if not tokens:
+        return list(STEPS)
+    aliases = {
+        "apply": "apply", "응모": "apply", "체험단": "apply",
+        "wish": "wish", "위시": "wish", "위시리스트": "wish", "위시리스트해제": "wish",
+        "win": "win", "당첨": "win", "당첨확인": "win",
+    }
+    selected = set()
+    for token in tokens:
+        if token not in aliases:
+            raise argparse.ArgumentTypeError(f"알 수 없는 실행 단계 '{token}' (응모, 위시, 당첨 중 선택)")
+        selected.add(aliases[token])
+    return [step for step in STEPS if step in selected]
 
 
 def parse_limit(raw: str, default: int = LIMIT_DEFAULT) -> int | None:
@@ -2823,11 +2848,213 @@ def apply_one(page, campaign: dict, skip_wishlist: bool = False,
             pass
 
 
-def run_apply(candidates: list, args) -> int:
-    from playwright.sync_api import sync_playwright
+def _print_step_summary(summary: str, summaries: list[str] | None):
+    if summaries is None:
+        print(summary)
+    else:
+        summaries.append(summary)
 
+
+def run_wish_cleanup_step(page, args, *, summaries: list[str] | None = None) -> dict:
+    deleted = failed = skipped = 0
+    try:
+        cfg = getattr(args, "notion_cfg", None) or load_notion_config()
+        if not cfg:
+            print("[위시] 노션 설정이 없어 위시리스트 해제를 건너뜁니다(대조할 DB 필요).")
+            return {"ok": True, "deleted": 0, "failed": 0, "skipped": 0}
+        rows = notion_rows(cfg)
+        if rows is None or len(rows) < WISH_MIN_NOTION_ROWS:
+            print(f"[위시] {wish_cleanup_plan([], rows)['error']}")
+            return {"ok": True, "deleted": 0, "failed": 0, "skipped": 0}
+        items = fetch_wish_list(page)
+        if items is None:
+            print("[위시] 위시 목록을 읽지 못했습니다. 지우지 않고 멈췄습니다.")
+            return {"ok": False, "deleted": 0, "failed": 0, "skipped": 0}
+        live = getattr(args, "live_items", None)
+        if live is None:
+            live = collect_campaigns(10)
+        plan = wish_cleanup_plan(items, rows, live)
+        if not plan["ok"]:
+            print(f"[위시] {plan['error']}")
+            return {"ok": True, "deleted": 0, "failed": 0, "skipped": 0}
+        candidates = plan["candidates"]
+        n = len(candidates)
+        if plan["risk"]:
+            share = round(100 * n / plan["wish_count"])
+            skipped = n
+            print(f"[위시] 삭제 후보가 전체의 {share}%입니다 — 안전을 위해 자동 삭제를 멈췄습니다. "
+                  "수동 [🧹 발표 완료 위시 정리]로 확인해 주세요.")
+        elif not candidates:
+            print("[위시] 지울 품목이 없습니다 — 위시와 노션이 이미 맞습니다.")
+        elif not live:
+            skipped = n
+            print("[위시] 모집 중 목록을 확인하지 못해 자동 삭제를 멈췄습니다.")
+        else:
+            skipped = n
+            streak_fail = 0
+            for idx, candidate in enumerate(candidates, 1):
+                if stop_requested():
+                    print("[위시] 중단 요청 — 남은 품목은 그대로 두었습니다.")
+                    break
+                res = wish_remove(page, candidate["productId"])
+                skipped -= 1
+                if res.get("ok"):
+                    # verified=None 은 '삭제 요청 2xx, 반영 확인 불가' — 성공으로 세되 사유를 남긴다.
+                    deleted += 1
+                    streak_fail = 0
+                    message = "위시에서 지웠습니다." if res.get("verified") is not False else "삭제 요청 성공(서버 반영은 확인 못함)."
+                else:
+                    failed += 1
+                    streak_fail += 1
+                    reason = res.get("error") or "삭제 실패"
+                    message = f"실패: {reason}"
+                print(f"  ({idx}/{n}) {candidate.get('title') or ''} … → {message}")
+                if streak_fail >= 3 and skipped:
+                    print("[위시] 연속 3건 실패 — 남은 품목은 두고 멈췄습니다.")
+                    break
+                if skipped and not stop_requested():
+                    time.sleep(random.uniform(0.6, 1.1))
+        return {"ok": failed == 0, "deleted": deleted, "failed": failed, "skipped": skipped}
+    finally:
+        _print_step_summary(f"[위시] 정리 끝 — 삭제 {deleted}건 / 실패 {failed}건 / 건너뜀 {skipped}건",
+                            summaries)
+
+
+def fetch_apply_history(page, status=None, max_pages: int = 30) -> tuple:
+    rows = []
+    for number in range(max_pages):
+        params = {"page": number, "size": 50}
+        if status is not None:
+            params["status"] = status
+        url = f"{HISTORY_API}?{urllib.parse.urlencode(params)}"
+        data, error = _json_get(page, url, referer=APPLY_HISTORY_REFERER)
+        batch = data.get("contents") if isinstance(data, dict) else None
+        if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
+            return None, error or f"신청 이력 응답 형식을 읽을 수 없습니다(페이지 {number})."
+        rows.extend(batch)
+        if data.get("isLast") or not batch:
+            return rows, ""
+        if number + 1 < max_pages:
+            time.sleep(random.uniform(0.3, 0.6))
+    return None, f"페이지 상한({max_pages})까지 신청 이력의 끝을 확인하지 못했습니다."
+
+
+def classify_apply_status(row: dict) -> tuple[str, str]:
+    status = row.get("applyStatus")
+    campaign = row.get("campaignStatus")
+    if not status:
+        return "unknown", "확인 불가"
+    if status == "WIN" and campaign in ("SHIPPING", "REVIEW_WRITING", "COMPLETED"):
+        return "win", "당첨"
+    if status == "LOSE":
+        return "lose", "미당첨"
+    if campaign == "IN_PROGRESS":
+        return "pending", "응모 진행중"
+    if campaign == "SELECTION":
+        return "selecting", "당첨자 선정중"
+    return "closed", "진행 종료"
+
+
+def _save_winner_state(path: Path, winners: dict):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False) as out:
+            temp_path = Path(out.name)
+            json.dump({"winners": winners}, out, ensure_ascii=False, indent=2)
+            out.write("\n")
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def winner_check(page, *, summaries: list[str] | None = None) -> dict:
+    rows, error = fetch_apply_history(page)
+    if rows is None:
+        print(f"[당첨] 신청 이력을 읽지 못했습니다: {error}")
+        return {"ok": False, "error": error}
+
+    counts = dict.fromkeys(("win", "lose", "pending", "selecting", "closed", "unknown"), 0)
+    classified = [(row, *classify_apply_status(row)) for row in rows]
+    for _, kind, _ in classified:
+        counts[kind] += 1
+    if rows and counts["unknown"] == len(rows):
+        print("[경고] 당첨 여부 필드를 읽지 못했습니다(사이트 응답 형식 변경 가능). 0건으로 단정하지 않습니다.")
+    elif counts["unknown"]:
+        print(f"[경고] 신청 {counts['unknown']}건에서 당첨 여부 필드를 읽지 못했습니다.")
+
+    data, error = _json_get(page, f"{HISTORY_API}?page=0&size=1&status=WIN",
+                            referer=APPLY_HISTORY_REFERER)
+    total = data.get("totalCount") if isinstance(data, dict) else None
+    if type(total) is not int or total < 0:
+        print(f"[경고] 당첨 건수를 교차 확인하지 못했습니다: {error or 'totalCount 확인 불가'}")
+    elif total != counts["win"]:
+        print(f"[경고] 서버 당첨 {total}건과 목록에서 분류한 당첨 {counts['win']}건이 다릅니다.")
+
+    state_path = Path(WINNER_STATE_FILE)
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {"winners": {}}
+    winners = state.get("winners") if isinstance(state, dict) else None
+    if not isinstance(winners, dict):
+        raise ValueError("당첨 기록 파일에서 winners 항목을 읽을 수 없습니다.")
+
+    now = datetime.now(timezone(timedelta(hours=9)))
+    checked_at = now.isoformat(timespec="seconds")
+    LOG_DIR.mkdir(exist_ok=True, parents=True)
+    path = LOG_DIR / f"winners_{now:%Y%m%d_%H%M%S}.csv"
+    messages, new_count = [], 0
+    with path.open("w", encoding="utf-8-sig", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow(("확인시각", "구분", "상품명", "브랜드", "applyHistoryId", "campaignId",
+                         "발표일", "배송예정", "후기마감", "링크", "새당첨"))
+        for row, kind, label in classified:
+            history_id = str(row.get("applyHistoryId") or "")
+            title = row.get("campaignTitle") or ""
+            brand_data = row.get("brand")
+            brand = (brand_data.get("name") or "") if isinstance(brand_data, dict) else ""
+            ship = row.get("shipPlanAt") or ""
+            due = row.get("reviewDueAt") or ""
+            link = (BASE + "/giftbox/trial-campaign/applied/" + urllib.parse.quote(history_id, safe="")
+                    if history_id else "")
+            is_new = kind == "win" and bool(history_id) and history_id not in winners
+            if is_new:
+                winners[history_id] = {"title": title, "brand": brand, "first_seen": checked_at}
+                new_count += 1
+                details = [f"배송 예정 {ship}" if ship else "", f"후기 마감 {due}" if due else "", link]
+                name = f"{title} ({brand})" if brand else title
+                messages.append(f"[당첨] ★ 새 당첨: {name} — " + " · ".join(filter(None, details)))
+            if kind == "win" and due:
+                try:
+                    deadline = datetime.fromisoformat(str(due).replace("Z", "+00:00"))
+                except ValueError:
+                    pass
+                else:
+                    if deadline.tzinfo is not None:
+                        deadline = deadline.astimezone(now.tzinfo)
+                    if 0 <= (deadline.date() - now.date()).days <= 3:
+                        messages.append(f"[당첨] ⏰ 후기 마감 임박: {title} · {due}" + (f" · {link}" if link else ""))
+            writer.writerow((checked_at, label, title, brand, history_id, row.get("campaignId") or "",
+                             row.get("announceAt") or "", ship, due, link, "Y" if is_new else ""))
+    _save_winner_state(state_path, winners)
+
+    summary = (f"[당첨] 신청 {len(rows)}건 · 당첨 {counts['win']}건(새 당첨 {new_count}건)"
+               f" · 선정중 {counts['selecting']}건 · 응모 진행중 {counts['pending']}건"
+               f" · 미당첨 {counts['lose']}건 · 진행 종료 {counts['closed']}건")
+    if counts["unknown"]:
+        summary += f" · 확인 불가 {counts['unknown']}건"
+    _print_step_summary(summary, summaries)
+    for message in messages:
+        print(message)
+    print(f"[당첨] 결과 파일: {path}")
+    return {"ok": True, "total": len(rows), **counts, "new": new_count, "path": path}
+
+
+def _run_apply_step(page, candidates: list, args, summaries: list[str]) -> int:
     if not candidates:
-        print("신청할 후보가 없습니다.")
+        print("[응모] 신청할 후보가 없습니다 — 이 단계는 건너뜁니다.")
         return 0
 
     targets = candidates[: args.limit] if args.limit and args.limit > 0 else list(candidates)
@@ -2848,27 +3075,7 @@ def run_apply(candidates: list, args) -> int:
 
     results = []
     notion_ok = notion_fail = 0
-    with sync_playwright() as p:
-        ctx = _launch(p, headless=args.headless, mode="mobile")
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-
-        if not _ensure_session(ctx):
-            status, err = _login_probe(ctx)
-            try:
-                cookies = ctx.cookies()
-            except Exception:
-                cookies = []
-            summary = _cookie_summary(cookies)
-            ctx.close()
-            print(f"[중단] 로그인 세션이 없습니다 (HISTORY_API HTTP {status}{(' ' + err) if err else ''}).")
-            print(f"       쿠키: {', '.join(f'{d}({n})' for d, n in sorted(summary.items())) or '없음'}")
-            print(f"       (핵심: gift.kakao.com {_domain_count(summary, 'gift.kakao.com')}개 / "
-                  f"kakao.com {_domain_count(summary, 'kakao.com')}개 / "
-                  f"shopping-userauth-web.kakao.com {_domain_count(summary, 'shopping-userauth-web.kakao.com')}개)")
-            print("       먼저 웹 조종판의 [카카오 로그인 창 열기](또는 scripts\run_login.bat)로 로그인을 끝까지 마쳐 주세요.")
-            print("       (체험단 화면에서 뜨는 '카카오 계정으로 로그인하기'로는 gift 세션이 만들어지지 않습니다.)")
-            return 2
-
+    try:
         for idx, item in enumerate(targets, 1):
             if stop_requested():
                 print("\n[중단] 중단 요청을 받아 남은 상품은 신청하지 않습니다.")
@@ -2880,8 +3087,7 @@ def run_apply(candidates: list, args) -> int:
                                pre_submit_delay=(args.delay_min, args.delay_max))
             except LoginRequired:
                 print("로그인 필요 → 중단")
-                print("[중단] 로그인이 풀렸습니다. 웹 조종판의 [카카오 로그인 창 열기]로 다시 로그인한 뒤 재실행하세요.")
-                break
+                raise
             results.append(res)
             print(f"{res['status']} ({res['reason'][:80]})")
             # 노션 기록: 성공 건만, 건별 즉시. 노션 오류가 나도 신청 루프는 계속된다.
@@ -2896,34 +3102,152 @@ def run_apply(candidates: list, args) -> int:
             if idx < len(targets):
                 # 다음 상품 이동은 짧게만(긴 대기는 신청 버튼 직전에 이미 했다)
                 time.sleep(random.uniform(GAP_MIN, GAP_MAX))
-
-        ctx.close()
-
-    ok = sum(1 for r in results if r["status"] == "성공")
-    skip = sum(1 for r in results if r["status"] == "스킵")
-    fail = sum(1 for r in results if r["status"] in ("실패", "불확실"))
-    print("\n" + "=" * 60)
-    print(f"결과 요약: 성공 {ok}건 / 스킵 {skip}건 / 실패·불확실 {fail}건")
-    if notion_cfg:
-        print(f"노션 기록: {notion_ok}건 성공 / {notion_fail}건 실패 (참가자 열: {notion_cfg['column']})")
-    if any("고객센터로 문의" in (r.get("reason") or "") for r in results):
-        print("\n[안내] '체험단에 응모하지 못했어요 / 고객센터로 문의' 팝업이 뜬 건이 있습니다.")
-        print("       이 문구는 신청 POST 가 서버에서 거부됐는데 표준 에러 응답이 아닐 때 뜼니다.")
-        print("       사유 란의 '신청 응답 <status>' 와 logs/last_apply_request.json 을 확인해 주세요.")
-    if results:
-        path = save_results_csv(results)
-        print(f"결과 파일: {path.resolve()}")
-        print("\n[성공 목록]")
-        for r in results:
-            if r["status"] == "성공":
-                print(f"  - {r['title']} [{r['brand']}]")
-    print("=" * 60)
+    finally:
+        ok = sum(1 for r in results if r["status"] == "성공")
+        skip = sum(1 for r in results if r["status"] == "스킵")
+        fail = sum(1 for r in results if r["status"] in ("실패", "불확실"))
+        summaries.append(f"결과 요약: 성공 {ok}건 / 스킵 {skip}건 / 실패·불확실 {fail}건")
+        if notion_cfg:
+            summaries.append(f"노션 기록: {notion_ok}건 성공 / {notion_fail}건 실패 (참가자 열: {notion_cfg['column']})")
+        if any("고객센터로 문의" in (r.get("reason") or "") for r in results):
+            print("\n[안내] '체험단에 응모하지 못했어요 / 고객센터로 문의' 팝업이 뜬 건이 있습니다.")
+            print("       이 문구는 신청 POST 가 서버에서 거부됐는데 표준 에러 응답이 아닐 때 뜼니다.")
+            print("       사유 란의 '신청 응답 <status>' 와 logs/last_apply_request.json 을 확인해 주세요.")
+        if results:
+            try:
+                path = save_results_csv(results)
+            except OSError as exc:
+                print(f"[오류] 응모 결과 파일 저장 실패: {exc}")
+                fail += 1
+            else:
+                print(f"결과 파일: {path.resolve()}")
+            print("\n[성공 목록]")
+            for r in results:
+                if r["status"] == "성공":
+                    print(f"  - {r['title']} [{r['brand']}]")
     return 0 if fail == 0 else 3
+
+
+def run_pipeline(candidates: list, args) -> int:
+    from playwright.sync_api import sync_playwright
+
+    steps = args.steps
+    print(f"[단계] {' → '.join(STEP_LABELS[step] for step in steps)} (체크된 단계만)")
+    summaries = []
+    rc = 0
+    with sync_playwright() as p:
+        ctx = _launch(p, headless=args.headless, mode="mobile")
+        try:
+            if not _ensure_session(ctx):
+                status, err = _login_probe(ctx)
+                try:
+                    cookies = ctx.cookies()
+                except Exception:
+                    cookies = []
+                summary = _cookie_summary(cookies)
+                print(f"[중단] 로그인 세션이 없습니다 (HISTORY_API HTTP {status}{(' ' + err) if err else ''}).")
+                print(f"       쿠키: {', '.join(f'{d}({n})' for d, n in sorted(summary.items())) or '없음'}")
+                print(f"       (핵심: gift.kakao.com {_domain_count(summary, 'gift.kakao.com')}개 / "
+                      f"kakao.com {_domain_count(summary, 'kakao.com')}개 / "
+                      f"shopping-userauth-web.kakao.com {_domain_count(summary, 'shopping-userauth-web.kakao.com')}개)")
+                print(r"       먼저 웹 조종판의 [카카오 로그인 창 열기](또는 scripts\run_login.bat)로 로그인을 끝까지 마쳐 주세요.")
+                print("       (체험단 화면에서 뜨는 '카카오 계정으로 로그인하기'로는 gift 세션이 만들어지지 않습니다.)")
+                return 2
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            for idx, step in enumerate(steps, 1):
+                if stop_requested():
+                    print("[중단] 중단 요청을 받아 남은 단계는 실행하지 않습니다.")
+                    break
+                print(f"\n[{idx}/{len(steps)}] {STEP_LABELS[step]}")
+                try:
+                    if step == "apply":
+                        rc = max(rc, _run_apply_step(page, candidates, args, summaries))
+                    else:
+                        if step == "wish":
+                            result = run_wish_cleanup_step(page, args, summaries=summaries)
+                        else:
+                            result = winner_check(page, summaries=summaries)
+                        if not result["ok"]:
+                            rc = max(rc, 3)
+                except LoginRequired:
+                    print("[중단] 로그인이 풀렸습니다. 웹 조종판의 [카카오 로그인 창 열기]로 다시 로그인한 뒤 재실행하세요.")
+                    rc = 2
+                    break
+                except Exception as exc:
+                    print(f"[오류] {STEP_LABELS[step]} 단계 실패: {type(exc).__name__}: {exc}")
+                    rc = max(rc, 3)
+        finally:
+            ctx.close()
+            if summaries:
+                print("\n" + "=" * 60)
+                for summary in summaries:
+                    print(summary)
+                print("=" * 60)
+    return rc
+
+
+def run_apply(candidates: list, args) -> int:
+    """기존 응모 호출부를 파이프라인으로 연결한다."""
+    if not hasattr(args, "steps"):
+        args.steps = ["apply"]
+    return run_pipeline(candidates, args)
 
 
 # ---------------------------------------------------------------------------
 # 6. 진입점
 # ---------------------------------------------------------------------------
+def _prepare_apply_candidates(args, mode: str) -> tuple[list, list, int]:
+    flt = load_filter()
+    items = collect_campaigns(args.max_pages)
+    args.live_items = items
+    if not items:
+        print("[안내] 진행 중인 체험단을 가져오지 못했습니다. 네트워크 또는 사이트 변경 여부를 확인하세요.")
+        return [], [], 1
+
+    applied = collect_applied_ids()
+    if mode != "notion":
+        candidates, held, _ = build_candidates(
+            items, flt, args.sort, applied, include_unknown=args.include_unknown
+        )
+        return candidates, held, 0
+
+    # ── 1번 모드: 노션 DB 에 이미 등록된 행 중 내 열이 비어 있는 상품만 신청한다.
+    #    카카오 목록에만 있고 노션에 없는 신규 상품은 절대 넣지 않는다.
+    notion_cfg = args.notion_cfg
+    if not notion_cfg:
+        print("[중단] 1번 모드(노션 미체크만)는 노션 설정이 필요합니다.")
+        print("       배치로 실행하려면: python main.py --setup-notion")
+        return [], [], 1
+    rows = notion_rows(notion_cfg)
+    if rows is None:
+        print("[중단] 노션 DB 를 읽지 못해 미체크 목록을 확인할 수 없습니다.")
+        print("       (중복 신청을 막기 위해 이번 응모는 진행하지 않습니다.)")
+        return [], [], 1
+    args.notion_index = notion_index_from_rows(rows)
+    candidates, held, nstat = select_notion_targets(
+        rows, items, applied=applied, flt=flt, sort_mode=args.sort,
+        include_unknown=args.include_unknown, ignore_categories=args.notion_all)
+    print(f"[노션] DB {nstat['rows']}행 중 내 열({notion_cfg['column']}) 체크 완료 {nstat['checked']}행 제외"
+          f" → 미체크 {nstat['pending']}건")
+    if nstat["no_link"]:
+        print(f"       링크(캠페인 주소)가 없어 건너뛴 행 {nstat['no_link']}행")
+    print(f"       지금 모집 중 {nstat['live']}건 · 카카오 목록에 없음(모집 종료·삭제) {nstat['ended']}건 제외")
+    if nstat["applied_checked"]:
+        print(f"       이미 신청한 건 {nstat['applied']}건 제외")
+    else:
+        print("       (신청 이력을 확인하지 못했습니다 — 웹 조종판 [카카오 로그인 창 열기]로 로그인하면 이미 신청한 건도 걸러집니다)")
+    if nstat["dup"]:
+        print(f"       같은 캠페인이 여러 행에 있어 1건으로 합침 {nstat['dup']}행")
+    if args.notion_all:
+        print("       카테고리 기준 무시(--notion-all): 제외 카테고리도 대상에 포함")
+    elif nstat["deny"] or nstat["hold"]:
+        print(f"       카테고리 기준 제외 {nstat['deny']}건 · 카테고리 미확인 보류 {nstat['hold']}건")
+    print(f"     → 신청 대상 {len(candidates)}건 (노션에 없는 신규 상품은 넣지 않습니다)")
+    if not candidates:
+        print("미체크 상품이 없습니다. (노션 DB 기준 · 지금 모집 중인 것만)")
+    return candidates, held, 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="카카오 선물하기 체험단 자동 신청 (모바일 에뮬레이션)",
@@ -2938,6 +3262,8 @@ def main(argv=None) -> int:
     ap.add_argument("--logout", action="store_true",
                     help="저장된 카카오 로그인 세션을 지운다(다른 계정으로 다시 로그인할 수 있게)")
     ap.add_argument("--dry-run", action="store_true", help="실제 신청 없이 후보 목록만 출력")
+    ap.add_argument("--steps", type=parse_steps, default="",
+                    help="실행할 단계 (기본: apply,wish,win = 셋 다)")
     ap.add_argument("--limit", type=_limit_arg, default=None,
                     help=f"실제 신청할 최대 개수 — 0 또는 all/전체 = 제한 없이 전부 "
                          f"(미지정 시 실행하면서 물어봄, Enter 시 기본 {LIMIT_DEFAULT})")
@@ -2969,6 +3295,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     reset_stop()      # 새 실행 — 이전 중단 요청을 지운다
 
+    if not args.steps:
+        print("[중단] 실행할 단계가 없습니다. 체크박스를 하나 이상 선택해 주세요.")
+        return 2
+
     if args.logout:
         return 0 if logout().get("ok") else 1
 
@@ -2977,6 +3307,27 @@ def main(argv=None) -> int:
 
     if args.delay_min > args.delay_max:
         args.delay_min, args.delay_max = args.delay_max, args.delay_min
+
+    if args.login or args.login_mobile:
+        try:
+            return run_login("mobile" if args.login_mobile else "desktop", login_id=args.login_id or "")
+        except ImportError:
+            print("[오류] playwright 가 설치되지 않았습니다. run.bat 을 다시 실행해 주세요(자동 설치).")
+            return 1
+        except Exception as exc:
+            hint = _browser_hint(exc)
+            if hint:
+                print(f"[오류] {hint}")
+            else:
+                print(f"[오류] 로그인 실행 실패: {type(exc).__name__}: {exc}")
+            return 1
+
+    if "apply" not in args.steps:
+        if args.dry_run:
+            print_table([], 0, header="■ 신청 후보 (실제 신청 대상)")
+            print("\n※ dry-run 모드입니다. 실제 신청은 하나도 하지 않았습니다.")
+            return 0
+        return _run_selected_steps([], args)
 
     # ── 실행 모드/개수: 인자를 주면 그대로, 안 주면 대화형으로 물어본다(배치·자동화는 인자로).
     interactive = (not (args.login or args.login_mobile or args.dry_run or args.logout)) and sys.stdin.isatty()
@@ -2995,20 +3346,6 @@ def main(argv=None) -> int:
         args.limit = 0
     if args.limit == 0:
         print("[안내] 신청 개수 0 → 제한 없이 대상 전체를 신청합니다.")
-
-    if args.login or args.login_mobile:
-        try:
-            return run_login("mobile" if args.login_mobile else "desktop", login_id=args.login_id or "")
-        except ImportError:
-            print("[오류] playwright 가 설치되지 않았습니다. run.bat 을 다시 실행해 주세요(자동 설치).")
-            return 1
-        except Exception as exc:
-            hint = _browser_hint(exc)
-            if hint:
-                print(f"[오류] {hint}")
-            else:
-                print(f"[오류] 로그인 실행 실패: {type(exc).__name__}: {exc}")
-            return 1
 
     # ── 노션 설정: 한 번 저장해 두면 토큰·DB ID 는 다시 묻지 않는다.
     #    설정이 없을 때(첫 실행)만 만들지 물어보고, '설정 변경'은 --setup-notion 또는 웹의 ⚙ 설정 변경으로 한다.
@@ -3045,57 +3382,13 @@ def main(argv=None) -> int:
         notion_cfg["column"] = ask_notion_column(notion_cfg)
         args.notion_cfg = notion_cfg
 
-    flt = load_filter()
-    items = collect_campaigns(args.max_pages)
-    if not items:
-        print("[안내] 진행 중인 체험단을 가져오지 못했습니다. 네트워크 또는 사이트 변경 여부를 확인하세요.")
-        return 1
-
-    applied = collect_applied_ids()
-    if mode == "notion":
-        # 1번 모드는 노션 DB 행을 기준으로 따로 고른다(아래 분기에서 채운다).
-        candidates, held, denied = [], [], 0
-    else:
-        candidates, held, denied = build_candidates(
-            items, flt, args.sort, applied, include_unknown=args.include_unknown
-        )
-
-
-    # ── 1번 모드: 노션 DB 에 이미 등록된 행 중 내 열이 비어 있는 상품만 신청한다.
-    #    카카오 목록에만 있고 노션에 없는 신규 상품은 절대 넣지 않는다.
-    if mode == "notion":
-        if not notion_cfg:
-            print("[중단] 1번 모드(노션 미체크만)는 노션 설정이 필요합니다.")
-            print("       배치로 실행하려면: python main.py --setup-notion")
-            return 1
-        rows = notion_rows(notion_cfg)
-        if rows is None:
-            print("[중단] 노션 DB 를 읽지 못해 미체크 목록을 확인할 수 없습니다.")
-            print("       (중복 신청을 막기 위해 이번 실행은 진행하지 않습니다.)")
-            return 1
-        args.notion_index = notion_index_from_rows(rows)
-        candidates, held, nstat = select_notion_targets(
-            rows, items, applied=applied, flt=flt, sort_mode=args.sort,
-            include_unknown=args.include_unknown, ignore_categories=args.notion_all)
-        print(f"[노션] DB {nstat['rows']}행 중 내 열({notion_cfg['column']}) 체크 완료 {nstat['checked']}행 제외"
-              f" → 미체크 {nstat['pending']}건")
-        if nstat["no_link"]:
-            print(f"       링크(캠페인 주소)가 없어 건너뛴 행 {nstat['no_link']}행")
-        print(f"       지금 모집 중 {nstat['live']}건 · 카카오 목록에 없음(모집 종료·삭제) {nstat['ended']}건 제외")
-        if nstat["applied_checked"]:
-            print(f"       이미 신청한 건 {nstat['applied']}건 제외")
-        else:
-            print("       (신청 이력을 확인하지 못했습니다 — 웹 조종판 [카카오 로그인 창 열기]로 로그인하면 이미 신청한 건도 걸러집니다)")
-        if nstat["dup"]:
-            print(f"       같은 캠페인이 여러 행에 있어 1건으로 합침 {nstat['dup']}행")
-        if args.notion_all:
-            print("       카테고리 기준 무시(--notion-all): 제외 카테고리도 대상에 포함")
-        elif nstat["deny"] or nstat["hold"]:
-            print(f"       카테고리 기준 제외 {nstat['deny']}건 · 카테고리 미확인 보류 {nstat['hold']}건")
-        print(f"     → 신청 대상 {len(candidates)}건 (노션에 없는 신규 상품은 넣지 않습니다)")
-        if not candidates:
-            print("미체크 상품이 없습니다. (노션 DB 기준 · 지금 모집 중인 것만)")
-            return 0
+    try:
+        candidates, held, prep_rc = _prepare_apply_candidates(args, mode)
+    except Exception as exc:
+        print(f"[오류] 응모 후보 준비 실패: {type(exc).__name__}: {exc}")
+        candidates, held, prep_rc = [], [], 1
+    if prep_rc and (args.dry_run or args.steps == ["apply"]):
+        return prep_rc
 
     if args.dry_run:
         print()
@@ -3114,6 +3407,11 @@ def main(argv=None) -> int:
     if held and not args.include_unknown:
         print(f"※ 카테고리 미확인 {len(held)}개는 자동 신청에서 제외했습니다.")
 
+    rc = _run_selected_steps(candidates, args)
+    return rc or prep_rc
+
+
+def _run_selected_steps(candidates: list, args) -> int:
     try:
         return run_apply(candidates, args)
     except ImportError:

@@ -17,6 +17,7 @@
 - 13부: 계정 메모장(accounts.txt) · 로그인 아이디 미리 채우기 · 완료 알람(크롬 알림) 검증
 - 14부: 발표 완료 위시 정리 — 위시 목록 API·DOM 폴백 · 노션 차집합 · 안전장치 · 삭제(모의) 검증
 - 15부: 카카오 로그인 아이디 목록 추가·수정·삭제(accounts.txt 보존 저장) 검증
+- 16부: 3단계 체크박스 · 위시리스트 해제 · 당첨 확인(모의) 검증
 """
 
 from __future__ import annotations
@@ -1068,19 +1069,20 @@ def test_web():
         tmp_secret.unlink(missing_ok=True)
 
         # 4) 인자 조립
+        default_step_args = ["--steps", "apply,wish,win"]
         check("웹: 1번 모드 인자", web_ui.build_argv({"mode": "notion", "limit": 5}) ==
-              ["--notion-pending", "--limit", "5"], str(web_ui.build_argv({"mode": "notion", "limit": 5})))
+              default_step_args + ["--notion-pending", "--limit", "5"], str(web_ui.build_argv({"mode": "notion", "limit": 5})))
         argv = web_ui.build_argv({"mode": "list", "limit": 3, "sort": "deadline",
                                  "skip_wishlist": True, "delay_min": 4, "delay_max": 6})
         check("웹: 2번 모드 인자(정렬·대기·위시)",
-              argv == ["--limit", "3", "--sort", "deadline", "--skip-wishlist",
+              argv == default_step_args + ["--limit", "3", "--sort", "deadline", "--skip-wishlist",
                        "--delay-min", "4.0", "--delay-max", "6.0"], str(argv))
         check("웹: --notion-all 인자", "--notion-all" in web_ui.build_argv({"mode": "notion", "notion_all": True}))
-        check("웹: limit 0 인자", web_ui.build_argv({"mode": "list", "limit": 0}) == ["--limit", "0"],
+        check("웹: limit 0 인자", web_ui.build_argv({"mode": "list", "limit": 0}) == default_step_args + ["--limit", "0"],
               str(web_ui.build_argv({"mode": "list", "limit": 0})))
-        check("웹: '전체' 인자도 0", web_ui.build_argv({"mode": "list", "limit": "전체"}) == ["--limit", "0"],
+        check("웹: '전체' 인자도 0", web_ui.build_argv({"mode": "list", "limit": "전체"}) == default_step_args + ["--limit", "0"],
               str(web_ui.build_argv({"mode": "list", "limit": "전체"})))
-        check("웹: 개수 미지정 인자 = 기본 100", web_ui.build_argv({"mode": "list"}) == ["--limit", "100"],
+        check("웹: 개수 미지정 인자 = 기본 100", web_ui.build_argv({"mode": "list"}) == default_step_args + ["--limit", "100"],
               str(web_ui.build_argv({"mode": "list"})))
         check("CLI: --limit all → 0(전체)", main._limit_arg("all") == 0 and main._limit_arg("전체") == 0,
               str((main._limit_arg("all"), main._limit_arg("전체"))))
@@ -1111,7 +1113,8 @@ def test_web():
             time.sleep(0.02)
         time.sleep(0.15)
         lp = web_ui.log_payload(0)
-        check("웹: 자동 신청 시작", r1["ok"] is True and r1["argv"][0] == "--notion-pending", str(r1))
+        check("웹: 자동 신청 시작", r1["ok"] is True
+              and r1["argv"] == default_step_args + ["--notion-pending", "--limit", "2"], str(r1))
         check("웹: 실행 중 두 번째 시작은 거부", r2["ok"] is False and "이미 실행 중" in r2["error"], str(r2))
         check("웹: 중단 요청 → 실행 종료", not web_ui.job_running())
         check("웹: 로그에 진행 출력이 쌓임", any("가짜" in l for l in lp["lines"]), str(lp["lines"][:3]))
@@ -3163,6 +3166,266 @@ def test_account_crud():
         web_ui.reset_state()
 
 
+# --------------------- 16부: 3단계 체크박스
+def test_step_checkboxes():
+    print("[16/16] 3단계 체크박스 · 위시리스트 해제 · 당첨 확인 검증")
+    import argparse
+    import csv
+    import subprocess
+    from tempfile import TemporaryDirectory
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import Mock, patch
+    from urllib.parse import parse_qs, urlsplit
+
+    import web_ui
+
+    defaults = ["apply", "wish", "win"]
+    for raw, expected in (
+        (None, defaults), ("", defaults), ("apply,win", ["apply", "win"]),
+        ("win,apply", ["apply", "win"]), ("당첨확인 응모,위시리스트해제 체험단", defaults),
+        ("none", []), ("없음", []),
+    ):
+        parsed = main.parse_steps(raw)
+        check(f"단계 파싱: {raw!r}", parsed == expected, repr(parsed))
+    try:
+        main.parse_steps("apply,invalid")
+    except argparse.ArgumentTypeError:
+        invalid_rejected = True
+    else:
+        invalid_rejected = False
+    check("단계 파싱: 알 수 없는 단계 거부", invalid_rejected)
+
+    with (
+        patch.object(main, "reset_stop"),
+        patch.object(main, "_prepare_apply_candidates", return_value=([], [], 0)) as prepare,
+        patch.object(main, "run_pipeline", return_value=0) as pipeline,
+        patch("sys.stdin", io.StringIO()),
+        contextlib.redirect_stdout(io.StringIO()) as output,
+    ):
+        default_rc = main.main(["--no-notion", "--limit", "1"])
+        default_call = pipeline.call_args
+        pipeline.reset_mock()
+        prepare.reset_mock()
+        wish_rc = main.main(["--steps", "wish"])
+        wish_call = pipeline.call_args
+        prepared_for_wish = prepare.called
+        pipeline.reset_mock()
+        empty_rc = main.main(["--steps", "none"])
+    check("CLI: --steps 생략 시 세 단계 전달",
+          default_rc == 0 and default_call is not None and default_call.args[1].steps == defaults)
+    check("CLI: --steps wish는 후보 준비 없이 위시만 실행",
+          wish_rc == 0 and wish_call is not None and wish_call.args[0] == []
+          and wish_call.args[1].steps == ["wish"] and not prepared_for_wish)
+    check("CLI: 빈 단계는 안내와 종료코드 2를 반환",
+          empty_rc == 2 and not pipeline.called
+          and "[중단] 실행할 단계가 없습니다. 체크박스를 하나 이상 선택해 주세요." in output.getvalue())
+
+    with patch.object(web_ui, "remember_column"):
+        for payload, expected in (
+            ({"steps": {"wish": True, "apply": True, "win": False}}, "apply,wish"),
+            ({}, "apply,wish,win"),
+            ({"steps": {"apply": False, "wish": False, "win": False}}, "none"),
+        ):
+            argv = web_ui.build_argv(payload)
+            check(f"웹 실행 인자: --steps {expected}", ["--steps", expected] == argv[:2], str(argv))
+
+    html = web_ui.PAGE_HTML
+    start_run = html.partition("async function startRun(){")[2].partition("async function stopRun(){")[0]
+    for step, checkbox, label in (
+        ("apply", "stepApply", "① 체험단 응모"),
+        ("wish", "stepWish", "② 위시리스트 해제"),
+        ("win", "stepWin", "③ 당첨 확인"),
+    ):
+        check(f"웹 화면: {label} 체크박스의 ID·라벨·기본 선택",
+              f'<input type="checkbox" id="{checkbox}" checked>{label}</label>' in html)
+        check(f"웹 화면: 실행 요청에서 {step} 체크 상태를 읽는다",
+              f'{step}: $("{checkbox}").checked' in start_run)
+    check("웹 화면: /api/start 요청에 steps 포함", bool(re.search(r'api\("/api/start",\s*\{\s*steps[, :]', start_run)))
+    check("웹 화면: 단계 순서와 응모 후보 안내",
+          "체크한 단계만 위 순서대로 한 번에 실행합니다. 응모는 후보 목록을 불러온 뒤 실행하세요." in html)
+
+    for status, campaign, kind, label in (
+        ("WIN", "SHIPPING", "win", "당첨"),
+        ("WIN", "REVIEW_WRITING", "win", "당첨"),
+        ("WIN", "COMPLETED", "win", "당첨"),
+        ("LOSE", "IN_PROGRESS", "lose", "미당첨"),
+        ("APPLIED", "IN_PROGRESS", "pending", "응모 진행중"),
+        ("APPLIED", "SELECTION", "selecting", "당첨자 선정중"),
+        ("APPLIED", "COMPLETED", "closed", "진행 종료"),
+        (None, "SHIPPING", "unknown", "확인 불가"),
+    ):
+        row = {"campaignStatus": campaign}
+        if status is not None:
+            row["applyStatus"] = status
+        result = main.classify_apply_status(row)
+        check(f"당첨 분류: {status}/{campaign}", result == (kind, label), str(result))
+
+    page = object()
+    history = [{"applyHistoryId": "history-1"}, {"applyHistoryId": "history-2"}]
+    with (
+        patch.object(main, "_json_get", side_effect=[
+            ({"contents": history[:1], "isLast": False}, ""),
+            ({"contents": history[1:], "isLast": True}, ""),
+        ]) as json_get,
+        patch.object(main.time, "sleep"),
+    ):
+        rows, error = main.fetch_apply_history(page, status="WIN")
+    check("신청 이력: 두 페이지를 합치고 isLast에서 정지",
+          rows == history and error == "" and json_get.call_count == 2, str(json_get.call_args_list))
+    queries = [parse_qs(urlsplit(call.args[1]).query) for call in json_get.call_args_list]
+    check("신청 이력: 각 페이지에 size=50과 status=WIN 전달",
+          queries == [{"page": [str(index)], "size": ["50"], "status": ["WIN"]} for index in range(2)],
+          str(queries))
+    check("신청 이력: 같은 페이지 객체와 신청 이력 Referer 전달",
+          json_get.call_count == 2 and all(
+              call.args[0] is page
+              and call.kwargs.get("referer") == main.BASE + "/giftbox/trial-campaign?tab=applied"
+              for call in json_get.call_args_list))
+
+    winner = {
+        "applyHistoryId": "history-1", "campaignId": "campaign-1",
+        "campaignTitle": "테스트 상품", "brand": {"name": "테스트 브랜드"},
+        "applyStatus": "WIN", "campaignStatus": "SHIPPING",
+        "shippingAddress": "TEST_ADDRESS", "phone": "TEST_PHONE",
+    }
+    with TemporaryDirectory() as tmp:
+        state_path = Path(tmp) / "kakao_winners.json"
+        log_dir = Path(tmp) / "logs"
+        with (
+            patch.object(main, "WINNER_STATE_FILE", state_path),
+            patch.object(main, "LOG_DIR", log_dir),
+            patch.object(main, "fetch_apply_history", return_value=([winner], "")),
+            patch.object(main, "_json_get", return_value=({"totalCount": 1}, "")) as cross_check,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            first = main.winner_check(page)
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+            csv_paths = list(log_dir.glob("winners_*.csv"))
+            csv_rows = []
+            if len(csv_paths) == 1:
+                with csv_paths[0].open(encoding="utf-8-sig", newline="") as src:
+                    csv_rows = list(csv.reader(src))
+            second = main.winner_check(page)
+
+        check("당첨 확인: 첫 조회에 새 당첨 1건을 알린다",
+              first.get("win") == first.get("new") == 1 and "★ 새 당첨: 테스트 상품" in output.getvalue())
+        record = state.get("winners", {}).get("history-1", {})
+        check("당첨 확인: 상태 파일에 당첨 이력 ID와 상품 정보를 저장",
+              record.get("title") == winner["campaignTitle"] and record.get("brand") == winner["brand"]["name"]
+              and bool(record.get("first_seen")), str(state))
+        check("당첨 확인: 재조회 시 같은 이력은 새 당첨 0건",
+              second.get("win") == 1 and second.get("new") == 0
+              and output.getvalue().count("★ 새 당첨:") == 1)
+        check("당첨 확인: 조회마다 WIN 필터와 size=1로 교차 확인",
+              cross_check.call_count == 2 and all(
+                  parse_qs(urlsplit(call.args[1]).query) == {"page": ["0"], "size": ["1"], "status": ["WIN"]}
+                  for call in cross_check.call_args_list))
+        check("당첨 CSV: logs에 지정된 컬럼만 저장하고 개인정보는 제외",
+              len(csv_rows) == 2 and csv_rows[0] == [
+                  "확인시각", "구분", "상품명", "브랜드", "applyHistoryId", "campaignId",
+                  "발표일", "배송예정", "후기마감", "링크", "새당첨",
+              ] and csv_rows[1][4] == "history-1" and csv_rows[1][-1] == "Y"
+              and all(marker not in str(csv_rows) for marker in ("TEST_ADDRESS", "TEST_PHONE")), str(csv_rows))
+
+    candidate = {"productId": 42, "title": "테스트 상품"}
+    live = [{"campaignId": "live-1"}]
+    wish_args = argparse.Namespace(notion_cfg={"enabled": True}, live_items=live)
+    for label, row_count, risk, candidates, deleted, skipped, message in (
+        ("정상 후보", 10, False, [candidate], 1, 0, "위시에서 지웠습니다."),
+        ("노션 9행", 9, False, [candidate], 0, 0, "테스트: 노션 행 부족"),
+        ("위험 비율", 10, True, [candidate], 0, 1, "안전을 위해 자동 삭제를 멈췄습니다."),
+        ("후보 없음", 10, False, [], 0, 0, "지울 품목이 없습니다"),
+    ):
+        notion = [{} for _ in range(row_count)]
+        plan = {"ok": True, "risk": risk, "candidates": candidates, "wish_count": 1, "error": "테스트: 노션 행 부족"}
+        with (
+            patch.object(main, "notion_rows", return_value=notion),
+            patch.object(main, "collect_campaigns") as collect,
+            patch.object(main, "fetch_wish_list", return_value=[candidate]) as fetch_wish,
+            patch.object(main, "wish_cleanup_plan", return_value=plan) as make_plan,
+            patch.object(main, "wish_remove", return_value={"ok": True, "verified": True}) as remove,
+            patch.object(main, "stop_requested", return_value=False),
+            patch.object(main.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            result = main.run_wish_cleanup_step(page, wish_args)
+        if row_count < 10:
+            expected_plan_args = ([], notion)
+        else:
+            expected_plan_args = ([candidate], notion, live)
+        check(f"위시 단계: {label}",
+              result == {"ok": True, "deleted": deleted, "failed": 0, "skipped": skipped}
+              and make_plan.call_count == 1 and make_plan.call_args.args == expected_plan_args
+              and fetch_wish.call_count == int(row_count >= 10) and not collect.called
+              and remove.call_count == deleted and (not deleted or remove.call_args.args == (page, 42))
+              and message in output.getvalue()
+              and f"[위시] 정리 끝 — 삭제 {deleted}건 / 실패 0건 / 건너뜀 {skipped}건" in output.getvalue(),
+              output.getvalue())
+
+    browser = object()
+    fake_playwright = ModuleType("playwright")
+    fake_sync_api = ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: contextlib.nullcontext(browser)
+    pipeline_args = argparse.Namespace(steps=defaults, headless=True, limit=1, sort="popular",
+                                       skip_wishlist=False, delay_min=0, delay_max=0)
+    for label, items, wish_error, expected, expected_rc in (
+        ("세 단계 순서", [winner], None, ["apply", "wish", "win"], 0),
+        ("응모 후보 없음", [], None, ["wish", "win"], 0),
+        ("위시 예외 후 계속", [winner], RuntimeError("테스트 위시 실패"), ["apply", "wish", "win"], 3),
+    ):
+        calls = []
+
+        def apply(page_arg, *_args, **_kwargs):
+            calls.append(("apply", page_arg))
+            return {"status": "스킵", "reason": "테스트"}
+
+        def wish(page_arg, *_args, **_kwargs):
+            calls.append(("wish", page_arg))
+            if wish_error is not None:
+                raise wish_error
+            return {"ok": True}
+
+        def win(page_arg, **_kwargs):
+            calls.append(("win", page_arg))
+            return {"ok": True}
+
+        ctx = SimpleNamespace(pages=[page], close=Mock())
+        with (
+            patch.dict(sys.modules, {"playwright": fake_playwright, "playwright.sync_api": fake_sync_api}),
+            patch.object(main, "_launch", return_value=ctx) as launch,
+            patch.object(main, "_ensure_session", return_value=True) as ensure,
+            patch.object(main, "stop_requested", return_value=False),
+            patch.object(main, "apply_one", side_effect=apply),
+            patch.object(main, "save_results_csv", return_value=ROOT / "logs" / "fake.csv"),
+            patch.object(main, "run_wish_cleanup_step", side_effect=wish),
+            patch.object(main, "winner_check", side_effect=win),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            rc = main.run_pipeline(items, pipeline_args)
+        check(f"파이프라인: {label}",
+              rc == expected_rc and calls == [(step, page) for step in expected]
+              and launch.call_count == 1 and launch.call_args.args == (browser,)
+              and ensure.call_count == 1 and ensure.call_args.args == (ctx,) and ctx.close.call_count == 1
+              and (bool(items) or "신청할 후보가 없습니다" in output.getvalue())
+              and (wish_error is None or "테스트 위시 실패" in output.getvalue()), output.getvalue())
+
+    summary = web_ui._parse_summary([
+        "[위시] 정리 끝 — 삭제 4건 / 실패 2건 / 건너뜀 0건",
+        "[당첨] 신청 8건 · 당첨 3건(새 당첨 1건) · 선정중 5건 · 응모 진행중 0건 · 미당첨 0건 · 진행 종료 0건",
+    ])
+    check("웹 요약: 위시 삭제·실패 건수", summary.get("wish") == [4, 2], str(summary))
+    check("웹 요약: 전체·새 당첨 건수", summary.get("win") == [3, 1], str(summary))
+    check("당첨 상태 파일: .gitignore 등록",
+          "kakao_winners.json" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines())
+    batch = (ROOT / "run.bat").read_bytes()
+    ascii_crlf = batch.isascii() and b"\r\n" in batch and b"\n" not in batch.replace(b"\r\n", b"")
+    unchanged = ascii_crlf or (
+        shutil.which("git") is not None
+        and subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "run.bat"], cwd=ROOT).returncode == 0
+    )
+    check("run.bat: 변경 없음 또는 ASCII·CRLF 유지", unchanged)
+
+
 if __name__ == "__main__":
     test_filter()
     test_apply_flow()
@@ -3179,6 +3442,7 @@ if __name__ == "__main__":
     test_accounts_alarm()
     test_wish_cleanup()
     test_account_crud()
+    test_step_checkboxes()
     cleanup()
     print()
     if FAILS:
