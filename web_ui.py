@@ -27,13 +27,14 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import main
 
-APP_VERSION = "3.0"
+APP_VERSION = main.APP_VERSION
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 LOG_MAX = 4000          # 로그 창에 보관할 최대 줄 수
@@ -1409,6 +1410,49 @@ def start_login(login_id: str = "") -> dict:
 # ---------------------------------------------------------------------------
 # 4. HTTP (127.0.0.1 전용)
 # ---------------------------------------------------------------------------
+def winners_overview() -> dict:
+    """조종판에서 사용할 당첨 기록과 계정별 건수를 반환한다."""
+    path = Path(main.WINNER_STATE_FILE)
+    result = {"ok": True, "count": 0, "accounts": [], "items": [],
+              "path": str(path), "mtime": "", "note": ""}
+    try:
+        with path.open(encoding="utf-8") as src:
+            mtime = os.fstat(src.fileno()).st_mtime
+            result["mtime"] = datetime.fromtimestamp(mtime, timezone.utc).isoformat()
+            state = json.load(src)
+        winners = state.get("winners") if isinstance(state, dict) else None
+        if not isinstance(winners, dict) or any(not isinstance(row, dict) for row in winners.values()):
+            raise ValueError("invalid winners state")
+    except FileNotFoundError:
+        result["note"] = "당첨 기록 파일이 아직 없습니다."
+        return result
+    except (OSError, ValueError):
+        result["note"] = "당첨 기록 파일을 읽지 못했습니다."
+        return result
+
+    fields = ("account", "title", "brand", "ship", "due", "checked_at", "first_seen", "link")
+    items = []
+    for history_id, row in winners.items():
+        item = {key: str(row.get(key) or "") for key in fields}
+        item["history_id"] = history_id
+        item["checked_at"] = item["checked_at"] or item["first_seen"]
+        items.append(item)
+
+    def checked_time(item):
+        try:
+            value = datetime.fromisoformat(item["checked_at"].replace("Z", "+00:00"))
+        except ValueError:
+            return datetime.min.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=timezone(timedelta(hours=9)))
+
+    items.sort(key=checked_time, reverse=True)
+    items.sort(key=lambda item: (not item["account"], item["account"]))
+    counts = Counter(item["account"] for item in items)
+    result.update(count=len(items), items=items,
+                  accounts=[{"name": name, "count": count} for name, count in counts.most_common()])
+    return result
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "KakaoTrialPanel/" + APP_VERSION
     protocol_version = "HTTP/1.1"
@@ -1451,6 +1495,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, PAGE_HTML, "text/html; charset=utf-8")
         elif path == "/api/status":
             self._json(api_status())
+        elif path == "/api/winners":
+            self._json(winners_overview())
         elif path == "/api/log":
             q = urllib.parse.parse_qs(parsed.query)
             try:
@@ -1676,6 +1722,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .modal h3:focus{outline:none}
   .modal .hint{margin:7px 0 0}
   .modal-list{display:flex;flex-direction:column;gap:8px;margin:14px 0;overflow:auto;flex:1 1 auto}
+  .modal-list.acct-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-content:start}
+  @media (max-width:520px){.modal-list.acct-grid{grid-template-columns:1fr}}
   .modal-list:empty::before{content:"저장된 아이디가 없습니다.";color:var(--muted);font-size:13px}
   button.acct{display:flex;align-items:center;gap:10px;width:100%;text-align:left;font:inherit;font-size:14px;
         color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:12px;
@@ -1686,6 +1734,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
         font-size:11.5px;line-height:19px;text-align:center;font-variant-numeric:tabular-nums}
   button.acct.on .k{background:var(--accent);color:var(--accent-ink);font-weight:700}
   button.acct .who{flex:1 1 auto;word-break:break-all}
+  .acct-grid button.acct .who{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal}
   .modal-foot{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;
         border-top:1px solid var(--line);padding-top:12px}
   .acct-row{display:flex;align-items:center;gap:8px;justify-content:space-between;
@@ -1832,6 +1881,25 @@ PAGE_HTML = r"""<!DOCTYPE html>
   </section>
 
   <section class="card">
+    <h2>당첨 기록 <span class="muted" id="winNote" style="font-weight:400;text-transform:none;letter-spacing:0"></span></h2>
+    <div class="row">
+      <label class="field">계정
+        <select id="winAccount"><option value="">전체 계정</option></select>
+      </label>
+      <button class="btn" id="btnReloadWinners" type="button">↻ 당첨 기록 새로고침</button>
+      <span class="muted" id="winUpdated"></span>
+    </div>
+    <div class="summary" id="winSummary" style="display:none"></div>
+    <div class="tbl-wrap empty" id="winTblWrap">
+      <table>
+        <thead><tr><th>계정</th><th>상품명</th><th>브랜드</th><th class="num">배송예정</th><th class="num">후기마감</th><th>확인시각</th></tr></thead>
+        <tbody id="winTblBody"></tbody>
+      </table>
+    </div>
+    <p class="hint">③ 당첨 확인을 실행하면 <b>계정별로</b> 여기에 쌓입니다(<code>kakao_winners.json</code>). 상품명을 누르면 신청 상세가 열립니다. 배송예정·후기마감은 <b>한국 시간</b> 기준 날짜로 보여 줍니다.</p>
+  </section>
+
+  <section class="card">
     <h2>실행</h2>
     <div class="row">
       <button class="btn primary" id="btnStart">자동 신청 시작</button>
@@ -1886,7 +1954,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <h3 id="loginModalTitle" tabindex="-1">카카오 로그인 아이디 선택
       <span class="muted" id="loginModalCount" style="font-weight:400;font-size:13px"></span></h3>
     <p class="hint">클릭하거나 <b>↑</b>/<b>↓</b> 이동 · <b>1~9</b> 바로 선택 · <b>Enter</b> 열기 · <b>Esc</b> 닫기</p>
-    <div class="modal-list" id="loginModalList"></div>
+    <div class="modal-list acct-grid" id="loginModalList"></div>
     <div class="modal-foot">
       <button class="btn" id="btnLoginManage" type="button">✏️ 아이디 관리</button>
       <button class="btn" id="btnLoginNoId" type="button">(아이디 입력 없이 그냥 열기)</button>
@@ -2097,14 +2165,14 @@ function accountPickerItems(){
   const known = accounts.some(a => a.account === (saved || ""));
   const list = [];
   if(saved && !known) list.push({id: saved, label: saved});
-  accounts.forEach(a => list.push({id: a.account, label: (a.label ? a.label + " · " : "") + a.account}));
+  accounts.forEach(a => list.push({id: a.account, label: a.label || a.account}));
   return list;
 }
 
 function renderLoginModal(){
   $("loginModalCount").textContent = modalItems.length ? "· " + modalItems.length + "개" : "";
   $("loginModalList").innerHTML = modalItems.map((it, i) =>
-    '<button type="button" class="acct' + (i === modalSel ? " on" : "") + '" data-idx="' + i + '">'
+    '<button type="button" class="acct' + (i === modalSel ? " on" : "") + '" data-idx="' + i + '" title="' + esc(it.id) + '">'
     + '<span class="k">' + (i + 1) + '</span><span class="who">' + esc(it.label) + '</span></button>').join("");
 }
 
@@ -2459,6 +2527,7 @@ async function refreshLog(){
   const running = !!r.running;
   /* 완료 알람: 실행 중 → 끝남으로 바뀐 그 순간에만 한 번(새로고침·재확인으로 중복 발송 없음) */
   if(prevRunning === true && !running){
+    refreshWinners();
     const fin = String(r.finished_at || "") + "|" + String(r.started_at || "");
     if(r.summary && fin !== lastNotifiedFinish){
       lastNotifiedFinish = fin;
@@ -2471,6 +2540,71 @@ async function refreshLog(){
   $("btnPreview").disabled = running;
   setPill($("runPill"), running ? "warn" : "ok", running ? "실행 중" : "대기 중");
   if(!running && r.summary) showSummary(r.summary);
+}
+
+/* ── 당첨 기록 ───────────────────────────────────── */
+let winData = null;
+const winDateFormat = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+});
+
+function winDate(value, withTime = false){
+  if(!/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value))
+    return value;
+  let iso = value.replace(" ", "T");
+  if(iso.length === 10) iso += "T00:00";
+  if(!/(Z|[+-]\d{2}:?\d{2})$/.test(iso)) iso += "+09:00";
+  const date = new Date(iso);
+  if(Number.isNaN(date.getTime())) return value;
+  const formatted = winDateFormat.format(date);
+  return withTime ? formatted : formatted.slice(0, 10);
+}
+
+async function refreshWinners(){
+  try {
+    const data = await api("/api/winners");
+    if(data.ok){
+      winData = data;
+      renderWinners();
+    }
+  } catch(e) { /* 다른 조종판 기능은 계속 동작한다. */ }
+}
+
+function renderWinners(){
+  if(!winData) return;
+  const {accounts, items, count, note, mtime} = winData;
+  const select = $("winAccount");
+  const previous = select.selectedIndex > 0 ? select.value : null;
+  const unknown = "(계정 미확인)";
+  select.replaceChildren(new Option("전체 계정", ""), ...accounts.map(({name, count}) =>
+    new Option((name || unknown) + " (" + count + ")", name)));
+  select.selectedIndex = accounts.findIndex(({name}) => name === previous) + 1;
+  const filtered = select.selectedIndex > 0;
+  const rows = filtered ? items.filter(item => item.account === select.value) : items;
+
+  $("winNote").textContent = note || "";
+  $("winUpdated").textContent = mtime ? "파일 수정 " + winDate(mtime, true) : "";
+  const summary = $("winSummary");
+  summary.style.display = "block";
+  summary.textContent = count
+    ? "당첨 기록 " + count + "건 · 계정 " + accounts.length + "개"
+      + (filtered ? " · '" + (select.value || unknown) + "' " + rows.length + "건" : "")
+    : "아직 당첨 기록이 없습니다 — ③ 당첨 확인을 실행해 보세요.";
+  $("winTblWrap").classList.toggle("empty", rows.length === 0);
+  $("winTblBody").innerHTML = rows.map(item => {
+    const link = /^https?:\/\//i.test(item.link)
+      ? '<a href="' + esc(item.link) + '" target="_blank" rel="noreferrer"' : "";
+    const title = esc(item.title);
+    return '<tr><td>' + (item.account ? esc(item.account) : '<span class="muted">' + unknown + '</span>')
+      + '</td><td>' + (link ? link + '>' + title + '</a>' : title)
+      + '</td><td>' + esc(item.brand)
+      + '</td><td class="num">' + esc(winDate(item.ship))
+      + '</td><td class="num">' + esc(winDate(item.due))
+      + '</td><td>' + esc(winDate(item.checked_at, true))
+      + (link ? ' <small>' + link + ' title="신청 상세 열기">↗</a></small>' : "")
+      + '</td></tr>';
+  }).join("");
 }
 
 /* ── 위시 정리(발표 완료) ───────────────────────── */
@@ -2770,9 +2904,13 @@ loadAccounts(true);
 refreshStatus();
 refreshLog();
 refreshWish();
+$("btnReloadWinners").onclick = refreshWinners;
+$("winAccount").onchange = renderWinners;
+refreshWinners();
 setInterval(refreshStatus, 5000);
 setInterval(refreshLog, 1200);
 setInterval(refreshWish, 1200);
+setInterval(refreshWinners, 30000);
 </script>
 </body>
 </html>

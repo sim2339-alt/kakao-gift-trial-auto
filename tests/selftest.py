@@ -18,6 +18,7 @@
 - 14부: 발표 완료 위시 정리 — 위시 목록 API·DOM 폴백 · 노션 차집합 · 안전장치 · 삭제(모의) 검증
 - 15부: 카카오 로그인 아이디 목록 추가·수정·삭제(accounts.txt 보존 저장) 검증
 - 16부: 3단계 체크박스 · 위시리스트 해제 · 당첨 확인(모의) 검증
+- 17부: 계정별 당첨 기록과 로그인 선택 팝업 검증
 """
 
 from __future__ import annotations
@@ -3295,6 +3296,7 @@ def test_step_checkboxes():
             patch.object(main, "WINNER_STATE_FILE", state_path),
             patch.object(main, "LOG_DIR", log_dir),
             patch.object(main, "fetch_apply_history", return_value=([winner], "")),
+            patch.object(main, "fetch_account", return_value={"nickname": "테스트계정", "masked_key": None}),
             patch.object(main, "_json_get", return_value=({"totalCount": 1}, "")) as cross_check,
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
@@ -3420,10 +3422,104 @@ def test_step_checkboxes():
     batch = (ROOT / "run.bat").read_bytes()
     crlf_only = b"\r\n" in batch and b"\n" not in batch.replace(b"\r\n", b"")
     in_git = (ROOT / ".git").exists() and shutil.which("git") is not None
-    git_unchanged = in_git and subprocess.run(
-        ["git", "diff", "--quiet", "HEAD", "--", "run.bat"], cwd=ROOT).returncode == 0
-    # 배포 ZIP 처럼 git 이 없는 폴더에서도 통과해야 한다 — 그때는 CRLF 만 확인한다.
-    check("run.bat: 줄바꿈 CRLF 유지(저장소면 변경 없음까지)", crlf_only and (git_unchanged or not in_git))
+    banner = "echo  카카오 체험단 자동 신청".encode("utf-8")
+    expected = subprocess.check_output(["git", "show", "HEAD:run.bat"], cwd=ROOT) if in_git else batch
+    expected = expected.replace(banner + b"\r\n", banner + b"  v3.1\r\n")
+    check("run.bat: v3.1 표시만 변경하고 CRLF 유지",
+          crlf_only and banner + b"  v3.1\r\n" in batch and batch == expected)
+
+
+# --------------------- 17부: 계정별 당첨 기록
+def test_winners_overview():
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import web_ui
+
+    print("[17/17] 계정별 당첨 기록과 로그인 선택 팝업 검증")
+    winner = {
+        "applyHistoryId": "history-1", "applyStatus": "WIN", "campaignStatus": "SHIPPING",
+        "shipPlanAt": "2026-12-07T23:00:00Z", "reviewDueAt": "2026-12-15T00:00:00+09:00",
+        "campaignId": "campaign-1", "announceAt": "2026-12-06",
+    }
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "kakao_winners.json"
+        with patch.object(main, "WINNER_STATE_FILE", path):
+            check("당첨 기록 API: 파일 없음", web_ui.winners_overview()["count"] == 0)
+            moments = [datetime.fromisoformat(f"2026-12-06T00:00:0{i}+09:00") for i in (1, 2)]
+            with (
+                patch.object(main, "LOG_DIR", Path(tmp) / "logs"),
+                patch.object(main, "fetch_apply_history", return_value=([winner], "")),
+                patch.object(main, "_json_get", return_value=({"totalCount": 1}, "")),
+                patch.object(main, "fetch_account", side_effect=[
+                    {"nickname": "테스트계정", "masked_key": None}, None,
+                ]) as fetch_account,
+                patch.object(main, "datetime", wraps=datetime) as clock,
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                clock.now.side_effect = moments
+                main.winner_check(object())
+                first = json.loads(path.read_text(encoding="utf-8"))["winners"]["history-1"]
+                winner["shipPlanAt"] = ""
+                main.winner_check(object())
+                second = json.loads(path.read_text(encoding="utf-8"))["winners"]["history-1"]
+            check("당첨 기록: 계정, 링크, 캠페인과 날짜 저장",
+                  first["account"] == "테스트계정"
+                  and first["link"] == main.BASE + "/giftbox/trial-campaign/applied/history-1"
+                  and first["ship"] == "2026-12-07T23:00:00Z" and first["due"] == winner["reviewDueAt"]
+                  and first["campaign_id"] == winner["campaignId"] and first["announce_at"] == winner["announceAt"]
+                  and bool(first["checked_at"]) and fetch_account.call_count == 2)
+            check("당첨 기록: 최초 시각·기존 값 유지, 확인 시각 갱신",
+                  second["first_seen"] == first["first_seen"] and second["checked_at"] > first["checked_at"]
+                  and second["account"] == first["account"] and second["ship"] == first["ship"]
+                  and output.getvalue().count("[경고] 로그인 계정 이름을 확인하지 못해") == 1)
+
+            old = {"title": "옛 상품", "brand": "옛 브랜드", "first_seen": "2026-11-01T00:00:00+09:00"}
+            path.write_text(json.dumps({"winners": {"old-1": old}}), encoding="utf-8")
+            data = web_ui.winners_overview()
+            check("당첨 기록 API: 이전 형식 호환",
+                  data["ok"] and data["count"] == 1 and data["items"][0]["account"] == ""
+                  and data["items"][0]["link"] == "" and data["items"][0]["checked_at"] == old["first_seen"]
+                  and data["path"] == str(path) and bool(data["mtime"]), str(data))
+
+            path.write_text(json.dumps({"winners": {
+                "old-1": old, "a-1": {"account": "가"},
+                "b-1": {"account": "나", "checked_at": "2026-12-06T09:00:00+09:00"},
+                "b-2": {"account": "나", "checked_at": "2026-12-06T01:00:00Z"},
+            }}), encoding="utf-8")
+            data = web_ui.winners_overview()
+            check("당첨 기록 API: 계정별 집계와 최신순 정렬",
+                  data["count"] == 4 and data["accounts"] == [
+                      {"name": "나", "count": 2}, {"name": "가", "count": 1}, {"name": "", "count": 1},
+                  ] and [item["history_id"] for item in data["items"]] == ["a-1", "b-2", "b-1", "old-1"],
+                  str(data))
+
+            httpd = web_ui.make_server("127.0.0.1", 0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{httpd.server_address[1]}/api/winners"
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    payload = json.load(response)
+                    check("당첨 기록 HTTP: GET /api/winners 200", response.status == 200 and payload == data)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+
+            path.write_text("{깨진", encoding="utf-8")
+            data = web_ui.winners_overview()
+            check("당첨 기록 API: 손상 JSON은 빈 목록", data["ok"] is True and data["count"] == 0
+                  and not data["items"] and bool(data["note"]), str(data))
+
+    html = web_ui.PAGE_HTML
+    picker, modal = html.split("function accountPickerItems(){", 1)[1].split("function renderLoginModal(){", 1)
+    modal = modal.split("function openLoginModal(){", 1)[0]
+    check("당첨 기록 HTML: 표와 계정 필터",
+          all(f'id="{element}"' in html for element in ("winTblBody", "winTblWrap", "winAccount")))
+    check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
+          "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
+          and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
+    check("버전: main.py와 web_ui.py 모두 3.1", main.APP_VERSION == web_ui.APP_VERSION == "3.1")
 
 
 if __name__ == "__main__":
@@ -3443,6 +3539,7 @@ if __name__ == "__main__":
     test_wish_cleanup()
     test_account_crud()
     test_step_checkboxes()
+    test_winners_overview()
     cleanup()
     print()
     if FAILS:

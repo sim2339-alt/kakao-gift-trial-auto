@@ -49,6 +49,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
+APP_VERSION = "3.1"
 BASE = "https://gift.kakao.com"
 LIST_API = BASE + "/a/partner-trial/api/v1/trial-campaigns"
 HISTORY_API = BASE + "/a/partner-trial/api/v1/trial-campaigns/apply"
@@ -2969,6 +2970,34 @@ def _save_winner_state(path: Path, winners: dict):
             temp_path.unlink(missing_ok=True)
 
 
+def winner_account_name(page=None) -> str:
+    """현재 페이지의 닉네임을 읽고, 실패하면 저장 세션으로 확인한다."""
+    try:
+        evaluate = getattr(page, "evaluate", None)
+        if callable(evaluate):
+            name = evaluate("""async () => {
+                try {
+                    const r = await fetch('/a/v1/header', {credentials:'include'});
+                    if (!r.ok) return null;
+                    const d = await r.json();
+                    return (d && d.user && d.user.nickname) || null;
+                } catch (e) { return null; }
+            }""")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    except Exception:
+        pass
+
+    try:
+        name = (fetch_account() or {}).get("nickname")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    except Exception:
+        pass
+    print("[경고] 로그인 계정 이름을 확인하지 못해 계정 칸을 비워 둡니다.")
+    return ""
+
+
 def winner_check(page, *, summaries: list[str] | None = None) -> dict:
     rows, error = fetch_apply_history(page)
     if rows is None:
@@ -2979,6 +3008,7 @@ def winner_check(page, *, summaries: list[str] | None = None) -> dict:
     classified = [(row, *classify_apply_status(row)) for row in rows]
     for _, kind, _ in classified:
         counts[kind] += 1
+    account = winner_account_name(page) if counts["win"] else ""
     if rows and counts["unknown"] == len(rows):
         print("[경고] 당첨 여부 필드를 읽지 못했습니다(사이트 응답 형식 변경 가능). 0건으로 단정하지 않습니다.")
     elif counts["unknown"]:
@@ -3022,11 +3052,26 @@ def winner_check(page, *, summaries: list[str] | None = None) -> dict:
             brand = (brand_data.get("name") or "") if isinstance(brand_data, dict) else ""
             ship = row.get("shipPlanAt") or ""
             due = row.get("reviewDueAt") or ""
+            campaign_id = row.get("campaignId") or ""
+            announce_at = row.get("announceAt") or ""
             link = (BASE + "/giftbox/trial-campaign/applied/" + urllib.parse.quote(history_id, safe="")
                     if history_id else "")
             is_new = kind == "win" and bool(history_id) and history_id not in winners
+            if kind == "win" and history_id:
+                record = winners.get(history_id)
+                if not isinstance(record, dict):
+                    record = {}
+                fields = {
+                    "title": title, "brand": brand, "account": account,
+                    "campaign_id": campaign_id, "announce_at": announce_at,
+                    "ship": ship, "due": due, "link": link,
+                }
+                for key, value in fields.items():
+                    record[key] = value or record.get(key) or ""
+                record["first_seen"] = record.get("first_seen") or checked_at
+                record["checked_at"] = now.isoformat(timespec="microseconds")
+                winners[history_id] = record
             if is_new:
-                winners[history_id] = {"title": title, "brand": brand, "first_seen": checked_at}
                 new_count += 1
                 details = [f"배송 예정 {ship}" if ship else "", f"후기 마감 {due}" if due else "", link]
                 name = f"{title} ({brand})" if brand else title
@@ -3041,8 +3086,8 @@ def winner_check(page, *, summaries: list[str] | None = None) -> dict:
                         deadline = deadline.astimezone(now.tzinfo)
                     if 0 <= (deadline.date() - now.date()).days <= 3:
                         messages.append(f"[당첨] ⏰ 후기 마감 임박: {title} · {due}" + (f" · {link}" if link else ""))
-            writer.writerow((checked_at, label, title, brand, history_id, row.get("campaignId") or "",
-                             row.get("announceAt") or "", ship, due, link, "Y" if is_new else ""))
+            writer.writerow((checked_at, label, title, brand, history_id, campaign_id,
+                             announce_at, ship, due, link, "Y" if is_new else ""))
     _save_winner_state(state_path, winners)
 
     summary = (f"[당첨] 신청 {len(rows)}건 · 당첨 {counts['win']}건(새 당첨 {new_count}건)"
