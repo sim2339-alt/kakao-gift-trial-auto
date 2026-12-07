@@ -930,7 +930,9 @@ def _wish_work(kind: str, token: str = "", confirm_text: str = "") -> dict:
         wish_add_line("[위시] 위시 목록을 읽는 중…")
         items = main.fetch_wish_list(page)
         if items is None:
-            return _wish_fail("위시 목록을 읽지 못했습니다(로그인·위시 화면 확인). 지우지 않았습니다.", kind)
+            reason = main.get_last_wish_error()
+            message = "위시 목록을 읽지 못했습니다(로그인·위시 화면 확인). 지우지 않았습니다."
+            return _wish_fail(f"{message} ({reason})" if reason else message, kind)
         wish_add_line(f"[위시] 위시 {len(items)}개를 읽었습니다.")
 
         cfg = main.load_notion_config()
@@ -1042,8 +1044,9 @@ def wish_preview() -> dict:
     _wish_begin("preview")
     try:
         return _wish_work("preview")
-    except main.LoginRequired:
-        return _wish_fail("로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요.", "preview")
+    except main.LoginRequired as exc:
+        message = "로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요."
+        return _wish_fail(f"{message} ({exc})" if str(exc) else message, "preview")
     except Exception as exc:
         return _wish_fail(f"위시 미리보기 중 오류: {type(exc).__name__}: {str(exc)[:120]}", "preview")
     finally:
@@ -1063,8 +1066,9 @@ def wish_cleanup(token: str = "", confirm_text: str = "") -> dict:
     _wish_begin("cleanup")
     try:
         return _wish_work("cleanup", token, confirm_text)
-    except main.LoginRequired:
-        return _wish_fail("로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요.", "cleanup")
+    except main.LoginRequired as exc:
+        message = "로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요."
+        return _wish_fail(f"{message} ({exc})" if str(exc) else message, "cleanup")
     except Exception as exc:
         return _wish_fail(f"위시 정리 중 오류: {type(exc).__name__}: {str(exc)[:120]}", "cleanup")
     finally:

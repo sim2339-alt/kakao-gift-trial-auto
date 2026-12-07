@@ -2785,11 +2785,17 @@ class _WishPage:
         self.context = type("Ctx", (), {"request": api})()
         self.dom_items = dom_items
         self.goto_urls = []
+        self.url = "about:blank"
+        self.selector_waits = []
         self.waits = 0
         self.mouse = type("Mouse", (), {"wheel": lambda self_, x, y: None})()
 
     def goto(self, url, wait_until=None, timeout=None):
         self.goto_urls.append(url)
+        self.url = url
+
+    def wait_for_selector(self, selector, timeout):
+        self.selector_waits.append((selector, timeout))
 
     def wait_for_timeout(self, ms):
         self.waits += 1
@@ -2807,6 +2813,9 @@ def _notion_rows(count=12, titles=None):
 
 
 def test_wish_cleanup():
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
     print("[14/15] 발표 완료 위시 정리 — 위시 조회 · 노션 차집합 · 안전장치 · 삭제 검증")
     import web_ui
 
@@ -2850,7 +2859,8 @@ def test_wish_cleanup():
         raised = False
     except main.LoginRequired:
         raised = True
-    check("위시 조회: 401 은 LoginRequired", raised)
+    check("위시 조회: 401 은 LoginRequired, 페이지와 상태 기록",
+          raised and "API 1페이지" in main.get_last_wish_error() and "HTTP 401" in main.get_last_wish_error())
 
     class _Broken:
         def get(self, url, headers=None, timeout=None):
@@ -2862,18 +2872,72 @@ def test_wish_cleanup():
     check("위시 조회: DOM 폴백은 위시 화면을 연다", dom_page.goto_urls == [main.WISH_LIST_REFERER] * 1,
           str(dom_page.goto_urls))
 
-    class _Partial:
-        def __init__(self):
-            self.n = 0
+    check("위시 조회: DOM 상품 링크를 최대 4초 대기",
+          bool(dom_page.selector_waits and dom_page.selector_waits[0][1] == 4000))
 
-        def get(self, url, headers=None, timeout=None):
-            self.n += 1
-            if self.n == 1:
-                return FakeApiResponse(200, {"wishList": {"contents": [{"product": {"id": 31, "name": "첫"}}],
-                                                          "last": False}, "nextKey": "P2"})
-            return FakeApiResponse(500, {})
-    check("위시 조회: 중간 페이지 실패면 일부만으로 판단하지 않는다(None)",
-          main.fetch_wish_list(_WishPage(_Partial())) is None)
+    last_page = FakeApiResponse(200, {"contents": []})
+    next_page = FakeApiResponse(200, {"contents": [], "nextKey": "P2"})
+    for response in (FakeApiResponse(400, ValueError("Bad request")),
+                     FakeApiResponse(200, {"wishList": {}, "errorCode": "OTHER"})):
+        request = Mock(side_effect=[response, last_page])
+        items = main.fetch_wish_list(_WishPage(SimpleNamespace(get=request)))
+        check("위시 조회: 400 또는 목록 형식 오류면 size 없이 재요청",
+              items == [] and [call.args[0] for call in request.call_args_list]
+              == [f"{main.WISH_LIST_API}?size=50", main.WISH_LIST_API]
+              and main.get_last_wish_error() == "")
+
+    get = Mock(side_effect=[next_page, TimeoutError("request timed out"),
+                            FakeApiResponse(503, {}), last_page])
+    with patch.object(main.time, "sleep") as sleep:
+        items = main.fetch_wish_list(_WishPage(SimpleNamespace(get=get)))
+    check("위시 조회: 타임아웃과 503은 같은 페이지에서 최대 두 번 재시도",
+          items == [] and get.call_count == 4 and sleep.call_count == 2
+          and all(call.args[0].endswith("?nextKey=P2") for call in get.call_args_list[1:]))
+
+    server_error = FakeApiResponse(500, {"error": {"errorCode": "UPSTREAM"}})
+    get = Mock(side_effect=[next_page, server_error, server_error, server_error])
+    partial = _WishPage(SimpleNamespace(get=get))
+    with patch.object(main.time, "sleep"):
+        items = main.fetch_wish_list(partial)
+    error = main.get_last_wish_error()
+    check("위시 조회: 빈 첫 페이지 뒤 중간 실패도 DOM 폴백 없이 중단",
+          items is None and get.call_count == 4 and not partial.goto_urls
+          and all(part in error for part in ("API 2페이지", "?nextKey=P2", "HTTP 500", "UPSTREAM")), error)
+
+    get = Mock(return_value=next_page)
+    check("위시 조회: 반복 nextKey에서 중단",
+          main.fetch_wish_list(_WishPage(SimpleNamespace(get=get))) is None
+          and get.call_count == 2 and "nextKey 반복" in main.get_last_wish_error())
+    check("위시 조회: 페이지 상한에서 원인 표시",
+          main.WISH_LIST_MAX_PAGES == 100
+          and main.fetch_wish_list(_WishPage(SimpleNamespace(get=get)), max_pages=1) is None
+          and "페이지 상한(1)" in main.get_last_wish_error())
+
+    dom_page.wait_for_selector = Mock(side_effect=TimeoutError("render wait"))
+    check("위시 조회: 렌더링 대기 실패 뒤에도 DOM을 읽음",
+          bool(main.fetch_wish_list(dom_page)))
+    dom_failure = _WishPage(_Broken())
+    dom_failure.evaluate = Mock(side_effect=RuntimeError("DOM unavailable"))
+    with patch.object(main, "notion_rows", return_value=_notion_rows()):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = main.run_wish_cleanup_step(dom_failure, SimpleNamespace(notion_cfg={"configured": True}))
+    error = main.get_last_wish_error()
+    check("위시 조회: CLI에 API와 DOM 실패 원인을 함께 표시",
+          not result["ok"] and error in output.getvalue()
+          and all(part in error for part in ("API 1페이지", "?size=50", "HTTP 404",
+                                            main.WISH_LIST_REFERER, "RuntimeError: DOM unavailable")), error)
+
+    @contextlib.contextmanager
+    def open_failed_dom():
+        yield dom_failure
+
+    with (patch.object(web_ui, "_open_wish_browser", open_failed_dom),
+          patch.object(web_ui, "_wish_blocked", return_value=None)):
+        result = web_ui.wish_preview()
+    check("위시 조회: 웹 실패 응답에 API와 DOM 실패 원인을 함께 표시",
+          not result["ok"] and error in result["error"], str(result))
+    web_ui.reset_state()
 
     # 3) 삭제 — 200+반영 확인 · 백업 주소 · 401 · 미반영
     api = _WishApi(delete_seq=[200])

@@ -43,6 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -69,7 +70,7 @@ WISH_STATE_API = BASE + "/a/product-detail/v1/items/{pid}/wishes/wish"
 WISH_LIST_API = BASE + "/a/v1/wish/wishes/all"
 WISH_LIST_REFERER = BASE + "/giftbox/wish"
 WISH_LIST_PAGE_SIZE = 50
-WISH_LIST_MAX_PAGES = 30
+WISH_LIST_MAX_PAGES = 100
 # 위시 해제 — 2026-12-02 실측으로 살아 있는 주소는 첫 번째(DELETE, 미로그인 시 401).
 # 나머지는 화면·API 개편에 대비한 후보(지금은 404).
 WISH_DELETE_APIS = (
@@ -2164,13 +2165,17 @@ def _click_first(page, patterns, scope=None, timeout: int = 3000) -> str | None:
     return None
 
 
-def _json_get(page, url: str, referer: str = "") -> tuple:
-    """브라우저 세션 쿠키를 그대로 쓴 JSON GET. 반환: (data, 오류문자열). 401 은 LoginRequired."""
+def _session_get(page, url: str, referer: str):
     headers = {"User-Agent": MOBILE_UA, "Accept": "application/json, text/plain, */*"}
     if referer:
         headers["Referer"] = referer
+    return page.context.request.get(url, headers=headers, timeout=20000)
+
+
+def _json_get(page, url: str, referer: str = "") -> tuple:
+    """브라우저 세션 쿠키를 그대로 쓴 JSON GET. 반환: (data, 오류문자열). 401 은 LoginRequired."""
     try:
-        resp = page.context.request.get(url, headers=headers, timeout=20000)
+        resp = _session_get(page, url, referer)
     except Exception as exc:
         return None, f"{type(exc).__name__}: {str(exc)[:80]}"
     if resp.status == 401:
@@ -2356,83 +2361,155 @@ WISH_DOM_JS = """() => {
   document.querySelectorAll("[data-product-id]").forEach(el => {
     push("/product/" + el.getAttribute("data-product-id"), el.innerText, "");
   });
-  return out;
+  const empty = /위시.*(?:없습니다|없어요|비어)/.test(document.body.innerText);
+  return out.length || empty ? out : null;
 }"""
+
+
+_last_wish_error: ContextVar[str] = ContextVar("last_wish_error", default="")
+
+
+def get_last_wish_error() -> str:
+    """현재 실행 컨텍스트에서 마지막 위시 목록 조회가 실패한 이유."""
+    return _last_wish_error.get()
+
+
+def _wish_exception(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
 
 
 def wish_list_from_dom(page, scrolls: int = 4) -> list | None:
     """위시 화면(/giftbox/wish)의 DOM 에서 상품 링크를 읽는다(API 폴백). 못 읽으면 None."""
+    def fail(reason):
+        current_url = getattr(page, "url", "") or WISH_LIST_REFERER
+        prior = get_last_wish_error()
+        _last_wish_error.set(f"{prior + ' / ' if prior else ''}DOM 폴백 ({current_url}): {reason}")
+
     try:
         page.goto(WISH_LIST_REFERER, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(1200)
-    except Exception:
+    except Exception as exc:
+        fail(f"페이지 이동 실패 ({_wish_exception(exc)})")
         return None
+    notes = []
+    try:
+        page.wait_for_selector(
+            'a[href*="/product/"], a[href*="/gift/"], [data-product-id], '
+            'text=/위시.*(?:없습니다|없어요|비어)/', timeout=4000,
+        )
+    except Exception as exc:
+        notes.append(f"렌더링 대기 ({_wish_exception(exc)})")
     for _ in range(max(0, int(scrolls or 0))):
         try:
             page.mouse.wheel(0, 1200)
             page.wait_for_timeout(400)
-        except Exception:
+        except Exception as exc:
+            notes.append(f"스크롤 ({_wish_exception(exc)})")
             break
     try:
         raw = page.evaluate(WISH_DOM_JS)
-    except Exception:
+    except Exception as exc:
+        fail(" / ".join([*notes, f"상품 링크 읽기 실패 ({_wish_exception(exc)})"]))
         return None
     if not isinstance(raw, list):
+        fail(" / ".join([*notes, "상품 링크나 빈 위시 안내를 확인하지 못했습니다"]))
         return None
     items = [_wish_product(row) for row in raw if isinstance(row, dict)]
     return [it for it in items if it]
 
 
-def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
-    """내 위시 전체를 페이지 순회로 읽는다.
+def _request_wish_page(page, url: str) -> tuple:
+    """반환: (목록 응답, HTTP 상태, 오류 설명, 재시도 가능 여부, 목록 형식 오류 여부)."""
+    try:
+        resp = _session_get(page, url, WISH_LIST_REFERER)
+    except Exception as exc:
+        detail = _wish_exception(exc)
+        transient = isinstance(exc, (ConnectionError, TimeoutError)) or bool(re.search(
+            r"timeout|timed out|ECONN|EAI_AGAIN|ETIMEDOUT|EPIPE|socket hang up|network error|ERR_(?:NETWORK|CONNECTION|TIMED_OUT)",
+            detail, re.IGNORECASE,
+        ))
+        return None, None, detail, transient, False
+    status = resp.status
+    if status == 401:
+        raise LoginRequired()
+    try:
+        data = resp.json()
+    except Exception as exc:
+        return None, status, f"JSON 읽기 실패 ({_wish_exception(exc)})", 500 <= status < 600, False
 
-    로그인이 풀렸으면 LoginRequired. API 로 못 읽으면 위시 화면 DOM 으로 한 번 더 시도한다.
-    일부 페이지만 읽고 끝난 경우(중간 실패·페이지 상한)는 잘못된 차집합을 만들지 않도록 None.
-    """
-    items, seen = [], set()
-    cursor, pages, failed = None, 0, False
-    first = True
-    while pages < max(1, int(max_pages or 1)):
-        if cursor:
-            url = f"{WISH_LIST_API}?nextKey={urllib.parse.quote(str(cursor), safe='')}"
-        elif first:
+    body = data if isinstance(data, dict) else {}
+    error = body.get("error")
+    code = error.get("errorCode") if isinstance(error, dict) else None
+    if code is None:
+        code = body.get("errorCode")
+    if status != 200:
+        return None, status, f"errorCode={code}" if code is not None else "", 500 <= status < 600, False
+    nested = body.get("wishList")
+    contents = nested.get("contents") if isinstance(nested, dict) else None
+    if isinstance(contents, list) or (contents is None and isinstance(body.get("contents"), list)):
+        return data, status, "", False, False
+    reason = "wishList/contents 목록 형식 오류"
+    if code is not None:
+        reason += f" (errorCode={code})"
+    return None, status, reason, False, True
+
+
+def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
+    """위시 전체를 읽는다. 첫 페이지 실패 시 DOM 폴백, 중간 실패 시 None, 401 시 LoginRequired."""
+    _last_wish_error.set("")
+    items, seen_products, seen_cursors = [], set(), set()
+    cursor = None
+    limit = max(1, int(max_pages or 1))
+    for number in range(1, limit + 1):
+        with_size = number == 1
+        if with_size:
             url = f"{WISH_LIST_API}?size={WISH_LIST_PAGE_SIZE}"
         else:
-            url = WISH_LIST_API
-        data, _err = _json_get(page, url, WISH_LIST_REFERER)
-        if data is None:
-            failed = True
-            break
-        if first and not isinstance(data.get("wishList"), dict) and "contents" not in data:
-            # 목록 모양이 아니면 오류 봉투다 — INVALID_PAGE_SIZE 면 size 없이 한 번 더(번들 코드와 같은 방식)
-            code = str(((data.get("error") or {}).get("errorCode")) or data.get("errorCode") or "")
-            if "INVALID_PAGE_SIZE" in code:
-                data, _err = _json_get(page, WISH_LIST_API, WISH_LIST_REFERER)
-                if data is None or (not isinstance(data.get("wishList"), dict) and "contents" not in data):
-                    failed = True
-                    break
-            else:
-                failed = True
+            url = f"{WISH_LIST_API}?nextKey={urllib.parse.quote(cursor, safe='')}"
+        errors = []
+        retries = 0
+        while True:
+            location = f"API {number}페이지 {url}"
+            try:
+                data, status, detail, transient, invalid_body = _request_wish_page(page, url)
+            except LoginRequired as exc:
+                reason = f"{location} (HTTP 401)"
+                _last_wish_error.set(reason)
+                raise LoginRequired(reason) from exc
+            if status is not None:
+                location += f" (HTTP {status})"
+            if data is not None:
                 break
-        first = False
-        batch, cursor, last = parse_wish_page(data)
-        for it in batch:
-            pid = it["productId"]
-            if pid in seen:
+            errors.append(f"{location}: {detail}" if detail else location)
+            if transient and retries < 2:
+                retries += 1
+                time.sleep(0.2 * retries)
                 continue
-            seen.add(pid)
-            items.append(it)
-        pages += 1
+            if with_size and (status == 400 or invalid_body):
+                url, with_size = WISH_LIST_API, False
+                continue
+            _last_wish_error.set(" / ".join(dict.fromkeys(errors)))
+            if number == 1:
+                result = wish_list_from_dom(page)
+                if result is not None:
+                    _last_wish_error.set("")
+                return result
+            return None
+
+        batch, cursor, last = parse_wish_page(data)
+        for item in batch:
+            pid = item["productId"]
+            if pid not in seen_products:
+                seen_products.add(pid)
+                items.append(item)
         if last or not cursor:
-            cursor = None
-            break
-    if failed:
-        if items:
-            return None          # 중간에 끊김 — 일부만 보고 지우지 않는다
-        return wish_list_from_dom(page)
-    if cursor and pages >= max_pages:
-        return None              # 끝까지 못 읽음 — 일부만으로 판단하지 않는다
-    return items
+            return items
+        if cursor in seen_cursors:
+            _last_wish_error.set(f"{location}: nextKey 반복 ({cursor})")
+            return None
+        seen_cursors.add(cursor)
+
+    _last_wish_error.set(f"{location}: nextKey가 남아 페이지 상한({limit}) 초과")
+    return None
 
 
 def wish_remove(page, product_id) -> dict:
@@ -2869,7 +2946,9 @@ def run_wish_cleanup_step(page, args, *, summaries: list[str] | None = None) -> 
             return {"ok": True, "deleted": 0, "failed": 0, "skipped": 0}
         items = fetch_wish_list(page)
         if items is None:
-            print("[위시] 위시 목록을 읽지 못했습니다. 지우지 않고 멈췄습니다.")
+            reason = get_last_wish_error()
+            message = "[위시] 위시 목록을 읽지 못했습니다. 지우지 않고 멈췄습니다."
+            print(f"{message} ({reason})" if reason else message)
             return {"ok": False, "deleted": 0, "failed": 0, "skipped": 0}
         live = getattr(args, "live_items", None)
         if live is None:
@@ -3222,8 +3301,9 @@ def run_pipeline(candidates: list, args) -> int:
                             result = winner_check(page, summaries=summaries)
                         if not result["ok"]:
                             rc = max(rc, 3)
-                except LoginRequired:
-                    print("[중단] 로그인이 풀렸습니다. 웹 조종판의 [카카오 로그인 창 열기]로 다시 로그인한 뒤 재실행하세요.")
+                except LoginRequired as exc:
+                    message = "[중단] 로그인이 풀렸습니다. 웹 조종판의 [카카오 로그인 창 열기]로 다시 로그인한 뒤 재실행하세요."
+                    print(f"{message} ({exc})" if step == "wish" and str(exc) else message)
                     rc = 2
                     break
                 except Exception as exc:
