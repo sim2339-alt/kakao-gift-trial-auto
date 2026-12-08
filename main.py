@@ -52,7 +52,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.4"
+APP_VERSION = "3.5"
 # 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
 # ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
 BUILD_COMMIT_ENV = "KGT_COMMIT"
@@ -75,7 +75,10 @@ WISH_STATE_API = BASE + "/a/product-detail/v1/items/{pid}/wishes/wish"
 WISH_LIST_API = BASE + "/a/v1/wish/wishes/all"
 WISH_LIST_REFERER = BASE + "/giftbox/wish"
 WISH_LIST_PAGE_SIZE = 50
-WISH_LIST_MAX_PAGES = 100
+# 실측(2026-12-08): 위시가 1,000개를 넘는 계정에서 nextKey 요청에 size 를 빼면 한 페이지가 10개만 와
+# 100페이지 상한(1,000개)을 넘겨 목록 조회가 통째로 실패했다. nextKey 요청에도 size=50 을 붙이고
+# 상한은 넉넉히(1,000페이지 = 5만 개) 두되, seen 커서로 무한루프만 막는다.
+WISH_LIST_MAX_PAGES = 1000
 # 위시 해제 — 2026-12-02 실측으로 살아 있는 주소는 첫 번째(DELETE, 미로그인 시 401).
 # 나머지는 화면·API 개편에 대비한 후보(지금은 404).
 WISH_DELETE_APIS = (
@@ -2102,22 +2105,60 @@ def _wait_for_login(page, ctx, wait_seconds: int = LOGIN_WAIT_SECONDS) -> tuple:
               f"(Enter 로 즉시 확인)      ", end="", flush=True)
 
 
-def _verify_mobile_session(p) -> tuple:
+def _verify_mobile_session(p, attempts: int = 2) -> tuple:
     """로그인 후 실제 신청에 쓰는 모바일(iPhone 14) 화면에서도 세션이 유지되는지 확인한다.
 
-    반환: (HISTORY_API 상태코드 또는 None, 오류문자열)
+    반환: (HISTORY_API 상태코드 또는 None, 오류문자열, 안내 dict)
+
+    실측(2026-12-08): 데스크톱 창에서 로그인해 HISTORY_API 200 을 받은 '직후' 새로 띄운 모바일 창은
+    401 을 돌려줬다. gift 세션(JSESSIONID 등)은 브라우저를 닫으면 사라지는 쿠키라 프로필 폴더에
+    남지 않고, 로그인 때 저장한 kakao_state.json 에만 들어 있다. 신청 단계(_ensure_session)는 그
+    백업을 복원해 통과하는데, 이 검증만 복원 없이 프로필로만 확인해 '로그인 실패(코드 3)'로 끝냈다.
+
+    → ① 새 모바일 창의 프로필 확인 ② 안 되면 kakao_state.json 세션 복원 후 재확인
+      ③ 그래도 안 되면 신청 화면을 한 번 열어(재진입) gift 세션을 다시 받게 한 뒤 재확인
+      ④ 한 번 더(새 창으로) 반복 — 첫 창을 열 때의 프로필 잠금·쿠키 기록 지연도 덮는다.
     """
-    try:
-        ctx = _launch(p, headless=True, mode="mobile")
-    except Exception as exc:
-        return "launch_error", f"{type(exc).__name__}: {str(exc)[:80]}"
-    try:
-        return _login_probe(ctx)
-    finally:
+    status, err = None, ""
+    note: dict = {}
+    total = max(1, int(attempts or 1))
+    for attempt in range(1, total + 1):
         try:
-            ctx.close()
-        except Exception:
-            pass
+            ctx = _launch(p, headless=True, mode="mobile")
+        except Exception as exc:
+            note = {"attempt": attempt, "launch_error": f"{type(exc).__name__}: {str(exc)[:80]}"}
+            status, err = "launch_error", note["launch_error"]
+            time.sleep(0.5 * attempt)
+            continue
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            status, err = _login_probe(ctx)
+            if status != 200:
+                restored = _restore_state(ctx)
+                if restored:
+                    note["restored"] = restored
+                    status, err = _login_probe(ctx)
+            if status != 200:
+                # 재진입: 신청 화면을 실제로 열면 gift 번들의 /a/v1/web/login 이 세션을 다시 만든다.
+                try:
+                    page.goto(LOGIN_TARGET, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(1200)
+                    note["reentry"] = True
+                except Exception:
+                    pass
+                status, err = _login_probe(ctx)
+            if status == 200:
+                note["attempt"] = attempt
+                return 200, "", note
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+        if attempt < total:
+            time.sleep(0.6 * attempt)
+    note.setdefault("attempt", total)
+    return status, err, note
 
 
 def _active_is(loc):
@@ -2834,18 +2875,23 @@ def run_auto_login(mode: str = "desktop", login_id: str = "", password: str | No
             except Exception:
                 pass
             try:
-                verify_status, _ = _verify_mobile_session(p)
+                verify_status, verify_err, verify_note = _verify_mobile_session(p)
             except Exception:
-                verify_status = "launch_error"
+                verify_status, verify_note = "launch_error", {}
 
     if ok:
         if verify_status == 200:
             print("  - [검증] 신청 화면(모바일 모드)에서도 세션 유지 확인 (HISTORY_API 200)")
+            if verify_note.get("restored"):
+                print(f"  - [세션] 저장한 세션 쿠키 {verify_note['restored']}개를 모바일 창에 다시 붙였습니다.")
         elif verify_status == "launch_error":
             print("  - [안내] 신청 화면 검증은 건너뜁니다.")
         else:
-            print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않습니다(HTTP {verify_status}).")
-            return 3
+            # 데스크톱 창에서 HISTORY_API 200 으로 로그인은 확인됐다. 이 검증의 401 만으로 계정 전체를
+            # 실패(코드 3)로 끝내면, 신청 단계(_ensure_session)에서 세션을 복원해 정상 진행될 계정까지 멈춘다.
+            # 경고만 남기고 신청 단계의 판정에 맡긴다.
+            print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않았습니다(HTTP {verify_status})."
+                  " 로그인 자체는 확인됐으니 신청 단계에서 세션을 다시 확인합니다.")
         if save:
             res = save_credentials(login_id, password)
             if res.get("ok"):
@@ -2873,7 +2919,7 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
                 pass
             ctx.close()
             print("[완료] 이미 로그인 세션이 있습니다. 세션을 kakao_state.json 에 다시 저장했습니다.")
-            status, err = _verify_mobile_session(p)
+            status, err, _note = _verify_mobile_session(p)
             if status == 200:
                 print("  - [검증] 신청 화면(모바일 모드)에서도 세션 유지 확인 (HISTORY_API 200)")
             elif status == "launch_error":
@@ -2882,7 +2928,7 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
                 print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않습니다"
                       f"(HTTP {status if status is not None else '없음'}{(' ' + err) if err else ''}).")
                 print("           웹 조종판의 [🔑 로그인](또는 scripts\run_login.bat)으로 다시 로그인해 주세요.")
-                return 1
+                print("           로그인 자체는 확인됐습니다 — 신청 단계에서 세션을 다시 확인합니다.")
             print("       이제 run.bat 을 실행하면 웹 조종판에서 미리보기·신청을 할 수 있습니다.")
             return 0
 
@@ -2942,7 +2988,7 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
             print(f"  - 쿠키 도메인: {', '.join(f'{d}({n})' for d, n in sorted(summary.items())) or '없음'}")
             if mode == "desktop":
                 # 데스크톱에서 만든 세션이 실제 신청용 모바일 화면에서도 통하는지 바로 확인
-                status, err = _verify_mobile_session(p)
+                status, err, _note = _verify_mobile_session(p)
                 if status == 200:
                     print("  - [검증] 신청 화면(모바일 모드)에서도 세션 유지 확인 (HISTORY_API 200)")
                 elif status == "launch_error":
@@ -2950,9 +2996,8 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
                 else:
                     print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않습니다"
                           f"(HTTP {status if status is not None else '없음'}{(' ' + err) if err else ''}).")
-                    print("           이 경우 아래 명령으로 모바일 화면에서 직접 로그인해 주세요:")
-                    print("             python main.py --login-mobile")
-                    return 3
+                    print("           로그인 자체는 확인됐습니다 — 신청 단계에서 세션을 다시 확인합니다.")
+                    print("           계속 401 이면 모바일 화면에서 직접 로그인해 보세요: python main.py --login-mobile")
             print("  이제 run.bat 을 실행해 웹 조종판에서 진행하세요.")
             return 0
 
@@ -3376,18 +3421,34 @@ def write_wish_diag(page, reason: str, path: Path | None = None) -> Path | None:
         return None
 
 
+def _wish_list_url(cursor=None, size=None) -> str:
+    """위시 목록 API 주소 — nextKey 페이지에도 size 를 붙인다(한 페이지 10개 → 50개)."""
+    query = []
+    if size:
+        query.append(f"size={int(size)}")
+    if cursor:
+        query.append(f"nextKey={urllib.parse.quote(str(cursor), safe='')}")
+    return f"{WISH_LIST_API}?{'&'.join(query)}" if query else WISH_LIST_API
+
+
+def _wish_partial_warning(message: str) -> None:
+    """상한·커서 반복처럼 '일부만 읽은' 상황은 실패로 만들지 않고 경고만 남긴다."""
+    _last_wish_error.set(f"경고: {message}")
+    _diag_add("notes", message)
+    print(f"[위시] [경고] {message}")
+
+
 def _wish_list_in_page(page, max_pages: int = WISH_LIST_MAX_PAGES) -> tuple:
     """위시 화면 안에서 같은 API 를 fetch 로 다시 부른다(쿠키가 그대로 붙는다).
 
     반환: (상품 목록 | None, 안내문). 401 이면 LoginRequired.
+    페이지 상한·커서 반복으로 더 못 읽어도 그때까지 모인 목록을 돌려준다(안내문에 사유).
     """
     items, seen, cursor = [], set(), None
     limit = max(1, int(max_pages or 1))
+    size = WISH_LIST_PAGE_SIZE
     for number in range(1, limit + 1):
-        if number == 1:
-            url = f"{WISH_LIST_API}?size={WISH_LIST_PAGE_SIZE}"
-        else:
-            url = f"{WISH_LIST_API}?nextKey={urllib.parse.quote(cursor, safe='')}"
+        url = _wish_list_url(cursor, size)
         try:
             raw = page.evaluate(WISH_PAGE_FETCH_JS, url)
         except Exception as exc:
@@ -3418,9 +3479,9 @@ def _wish_list_in_page(page, max_pages: int = WISH_LIST_MAX_PAGES) -> tuple:
         if last or not next_cursor:
             return items, f"페이지 안 fetch 성공 ({number}페이지 · 상품 {len(items)}개)"
         if next_cursor == cursor:
-            return None, f"페이지 안 fetch nextKey 반복 ({next_cursor})"
+            return items, f"페이지 안 fetch nextKey 반복 ({next_cursor}) · 모인 상품 {len(items)}개로 계속"
         cursor = next_cursor
-    return None, f"페이지 안 fetch 페이지 상한({limit}) 초과"
+    return items, f"페이지 안 fetch 페이지 상한({limit}) · 모인 상품 {len(items)}개로 계속"
 
 
 def wish_list_from_dom(page, scrolls: int = 4) -> list | None:
@@ -3541,18 +3602,18 @@ def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
 
     어떤 실패 경로에서도 사유가 비지 않는다 — 로그인 상태·API 주소/HTTP 상태/응답 본문·대체 경로 결과를
     모두 담고, logs/wish_diag_*.txt 에 같은 내용의 텍스트 덤프를 남긴다.
+    페이지 상한·nextKey 반복으로 끝까지 읽지 못하면 실패로 보지 않고 그때까지 모은 목록을 돌려주되
+    경고를 남긴다(위시 삭제는 목록에 있는 것만 지우므로 일부만 읽은 쪽이 안전하다).
     """
     _last_wish_error.set("")
     _diag_begin()
     items, seen_products, seen_cursors = [], set(), set()
     cursor = None
     limit = max(1, int(max_pages or 1))
+    with_size = True
+    location = ""
     for number in range(1, limit + 1):
-        with_size = number == 1
-        if with_size:
-            url = f"{WISH_LIST_API}?size={WISH_LIST_PAGE_SIZE}"
-        else:
-            url = f"{WISH_LIST_API}?nextKey={urllib.parse.quote(cursor, safe='')}"
+        url = _wish_list_url(cursor, WISH_LIST_PAGE_SIZE if with_size else None)
         errors = []
         retries = 0
         while True:
@@ -3573,7 +3634,9 @@ def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
                 time.sleep(0.2 * retries)
                 continue
             if with_size and (status == 400 or invalid_body):
-                url, with_size = WISH_LIST_API, False
+                # size 파라미터를 거부하는 응답이면 이 페이지부터 size 없이 다시 부른다.
+                with_size = False
+                url = _wish_list_url(cursor, None)
                 continue
             if number == 1:
                 _last_wish_error.set(" / ".join(dict.fromkeys(errors)))
@@ -3599,12 +3662,13 @@ def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
         if last or not cursor:
             return items
         if cursor in seen_cursors:
-            _wish_fail_and_dump(page, [f"{location}: nextKey 반복 ({cursor})"])
-            return None
+            _wish_partial_warning(f"{location}: nextKey 반복 ({cursor}) — 모인 위시 {len(items)}개로 계속합니다")
+            return items
         seen_cursors.add(cursor)
 
-    _wish_fail_and_dump(page, [f"{location}: nextKey가 남아 페이지 상한({limit}) 초과"])
-    return None
+    _wish_partial_warning(f"{location}: nextKey가 남았지만 페이지 상한({limit})에 닿았습니다 — "
+                          f"모인 위시 {len(items)}개로 계속합니다")
+    return items
 
 
 def wish_remove(page, product_id) -> dict:

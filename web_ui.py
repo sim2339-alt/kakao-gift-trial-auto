@@ -1613,18 +1613,23 @@ def batch_targets() -> list[str]:
     return main.selected_batch_accounts(_eligible_accounts(read_accounts()["accounts"]))
 
 
-def participate_select(account="", selected=True, all=False) -> dict:
+def participate_select(account="", selected=True, all=False, targets=None) -> dict:
     if not isinstance(selected, bool):
         return {"ok": False, "error": "참여 선택 값을 확인해 주세요."}
     eligible = _eligible_accounts(read_accounts()["accounts"])
     key = normalize_login_id(account).casefold()
     keys = {item.casefold() for item in eligible}
-    if all is not True and key not in keys:
+    picked = ({normalize_login_id(item).casefold() for item in targets if isinstance(item, str)}
+              if isinstance(targets, list) else None)
+    if picked is None and all is not True and key not in keys:
         return {"ok": False, "error": "아이디 목록에 있고 저장된 암호가 있는 계정만 선택할 수 있습니다."}
     try:
         with main._LOCAL_STATE_LOCK:
             excluded = set(main.load_settings()["participate_exclude"])
-            if all is True:
+            if picked is not None:
+                # 모달에서 체크한 목록 그대로 — 목록 밖 계정의 제외 상태는 건드리지 않는다.
+                excluded = (excluded - keys) | (keys - picked)
+            elif all is True:
                 excluded = set() if selected else excluded | keys
             elif selected:
                 excluded.discard(key)
@@ -1633,8 +1638,8 @@ def participate_select(account="", selected=True, all=False) -> dict:
             settings = main.save_settings({"participate_exclude": sorted(excluded)})
     except OSError:
         return {"ok": False, "error": "참여 대상을 저장하지 못했습니다."}
-    targets = main.selected_batch_accounts(eligible, settings)
-    return {"ok": True, "exclude": settings["participate_exclude"], "targets": targets, "count": len(targets)}
+    targets_now = main.selected_batch_accounts(eligible, settings)
+    return {"ok": True, "exclude": settings["participate_exclude"], "targets": targets_now, "count": len(targets_now)}
 
 
 def save_batch_settings(payload: dict) -> dict:
@@ -1644,6 +1649,31 @@ def save_batch_settings(payload: dict) -> dict:
         return {"ok": False, "error": "실행 설정을 저장하지 못했습니다."}
 
 
+def _payload_accounts(payload: dict) -> tuple:
+    """(이번 실행 대상, 저장된 암호가 있는 전체 계정).
+
+    모달에서 고른 목록(payload["accounts"])이 오면 그것만, 없으면 저장된 참여 설정을 따른다.
+    """
+    eligible = _eligible_accounts(read_accounts().get("accounts") or [])
+    wanted = payload.get("accounts")
+    if isinstance(wanted, list):
+        picked = {normalize_login_id(item).casefold() for item in wanted if isinstance(item, str)}
+        return [account for account in eligible if account.casefold() in picked], eligible
+    return main.selected_batch_accounts(eligible), eligible
+
+
+def _remember_batch_targets(accounts: list, eligible: list) -> None:
+    """이번에 고른 계정을 다음 모달의 기본값으로 기억한다(목록 밖 계정의 설정은 그대로)."""
+    picked = {account.casefold() for account in accounts}
+    untouched = {account.casefold() for account in eligible} - picked
+    try:
+        with main._LOCAL_STATE_LOCK:
+            outside = set(main.load_settings()["participate_exclude"]) - {a.casefold() for a in eligible}
+            main.save_settings({"participate_exclude": sorted(outside | untouched)})
+    except OSError:
+        pass
+
+
 def start_batch(payload: dict) -> dict:
     with STATE["lock"]:
         if STATE["batch"]["running"]:
@@ -1651,16 +1681,19 @@ def start_batch(payload: dict) -> dict:
         blocked = _auto_blocked("일괄 신청")
         if blocked:
             return {"ok": False, "error": blocked}
-        accounts = batch_targets()
+        accounts, eligible = _payload_accounts(payload)
         if not accounts:
-            return {"ok": False, "error": "선택된 계정이 없습니다. [🗂 아이디 · 비밀번호 관리]에서 암호를 저장하고 참여 대상을 선택해 주세요."}
+            return {"ok": False, "error": "참여할 아이디를 하나 이상 체크해 주세요(이 PC에 암호가 저장된 계정만 참여할 수 있습니다)."}
 
         main.reset_stop()
         started_at = now_text()
         batch = _batch_state()
         batch.update(running=True, started_at=started_at, accounts=accounts)
-        gap = (main.gap_seconds(payload.get("gap_sec")) if payload.get("gap_sec") is not None
-               else main.load_settings()["batch_gap_sec"])
+        # gap_sec 은 이제 '초' 단위 숫자다 — 예전에는 분으로 읽혀 6분이 60분이 되는 버그가 있었다.
+        gap = main.gap_seconds(payload.get("gap_sec") if payload.get("gap_sec") is not None
+                               else main.load_settings()["batch_gap_sec"], "sec")
+        if isinstance(payload.get("accounts"), list):
+            _remember_batch_targets(accounts, eligible)
         thread = threading.Thread(target=_run_batch, args=(accounts, {**payload, "gap_sec": gap}),
                                   daemon=True, name="batch-job")
         STATE.update(batch=batch, console=[], summary=None, phase="running", started_at=started_at,
@@ -1797,7 +1830,8 @@ def _run_batch(accounts: list, payload: dict) -> None:
     with STATE["lock"]:
         batch = STATE["batch"]
         batch.update(accounts=list(accounts), running=True)
-    gap = main.gap_seconds(payload.get("gap_sec", main.load_settings()["batch_gap_sec"]), "sec")
+    gap = main.gap_seconds(payload.get("gap_sec") if payload.get("gap_sec") is not None
+                           else main.load_settings()["batch_gap_sec"], "sec")
     totals = {"ok": 0, "skip": 0, "fail": 0}
     succeeded = 0
     error = None
@@ -1807,7 +1841,7 @@ def _run_batch(accounts: list, payload: dict) -> None:
     except OSError:
         log_dir = None
     try:
-        add_line(f"[일괄] 대상 {len(accounts)}개(선택한 계정만) — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
+        add_line(f"[일괄] 대상 {len(accounts)}개(체크한 계정만) — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
         if log_dir is not None:
             add_line(f"[일괄] 계정별 로그: {log_dir.relative_to(ROOT)} 폴더 (01_계정.txt 형식)")
         # 자동 로그인은 기존 세션을 재사용하므로 첫 계정도 새로운 세션에서 시작한다.
@@ -2128,7 +2162,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/settings-save":
             self._json(save_batch_settings(payload))
         elif path == "/api/participate-select":
-            self._json(participate_select(payload.get("account"), payload.get("selected"), payload.get("all")))
+            self._json(participate_select(payload.get("account"), payload.get("selected"), payload.get("all"),
+                                          payload.get("targets")))
         elif path == "/api/account-column":
             self._json(save_account_column(payload.get("account"), payload.get("column")))
         elif path == "/api/credentials-save":
@@ -2332,7 +2367,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .acct-row .check,.acct-row .rate-chip{white-space:nowrap}
   .acct-map{display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
   @media(max-width:540px){.acct-row .who{flex-basis:100%}}
-  /* v3.4 — 계정별 비밀번호·참여 선택·노션 열/참여율 한 줄, 계정 간 대기 모달 */
+  /* v3.5 — 계정 선택 모달(이번 실행에 참여할 아이디 체크 · 참여율 · 계정 간 대기) · 아이디 관리에서 참여 열 제거 */
   /* v3.3 — 접힌 당첨 기록 · 탭 · 저장된 암호 목록 */
   button.win-head{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
         font:inherit;font-size:14px;font-weight:700;color:var(--text);background:transparent;border:0;
@@ -2474,15 +2509,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
 
   <section class="card">
     <h2>실행</h2>
-    <div class="row">
-      <label class="field">계정 간 대기
-        <input id="batchGap" type="number" value="1" min="0" max="60" step="0.5">
-      </label>
-      <label class="field">단위
-        <select id="batchGapUnit"><option value="min">분</option><option value="sec">초</option></select>
-      </label>
-    </div>
-    <p class="hint" id="batchGapHint">= 60초 · 아이디 하나가 끝나고(로그아웃) 다음 아이디로 로그인하기 전에 쉽니다.</p>
+    <p class="hint" id="batchGapMoved">계정 간 대기(쉬는 시간)는 <b>[▶ 자동로그인 모두 참여]</b>를 누르면 나오는 <b>아이디 선택 창</b>에서 아이디와 함께 정합니다.</p>
     <div class="row">
       <button class="btn primary" id="btnStart">자동 신청 시작</button>
       <button class="btn danger" id="btnStop" disabled>중단</button>
@@ -2638,8 +2665,6 @@ PAGE_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="paneAcctList">
       <div class="row">
-        <button class="btn" id="participateAll" type="button">전체 선택</button>
-        <button class="btn" id="participateNone" type="button">전체 해제</button>
         <span id="participateCount" class="muted"></span>
         <button class="btn" id="btnAcctStats" type="button">🔄 참여율 새로고침</button>
         <span id="acctStatsNote" class="muted" aria-live="polite"></span>
@@ -2680,23 +2705,30 @@ PAGE_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="modal-back" id="batchModal" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
-  <div class="modal">
-    <h3 id="batchModalTitle">▶ 자동로그인 모두 참여</h3>
-    <p id="batchTargetsNote"></p>
+  <div class="modal wide">
+    <h3 id="batchModalTitle">▶ 자동로그인 모두 참여 — 이번에 참여할 아이디</h3>
+    <p class="hint" style="margin-top:0">이 PC에 비밀번호가 저장된 아이디만 고를 수 있습니다. <b>체크한 아이디만</b> 이번 실행에 참여합니다.</p>
+    <div class="row">
+      <button class="btn" id="batchPickAll" type="button">전체 선택</button>
+      <button class="btn" id="batchPickNone" type="button">전체 해제</button>
+      <span id="batchPickCount" class="muted"></span>
+    </div>
+    <div class="modal-list" id="batchAcctList"></div>
     <p class="hint" id="batchStepsNote"></p>
     <div class="row">
-      <label class="field">계정 간 몇 분 텀을 둘까요?
-        <input id="modalGap" type="number" min="0" value="1" step="0.5">
+      <label class="field">계정 간 대기
+        <input id="modalGap" type="number" min="0" max="60" value="6" step="0.5">
       </label>
       <label class="field">단위
         <select id="modalGapUnit"><option value="min">분</option><option value="sec">초</option></select>
       </label>
     </div>
+    <p class="hint" id="batchGapHint">= 360초 · 아이디 하나가 끝나고(로그아웃) 다음 아이디로 로그인하기 전에 쉽니다.</p>
     <p class="hint" id="batchEstimate"></p>
     <div class="banner" id="batchStartBanner"></div>
     <div class="modal-foot">
       <button class="btn" id="btnBatchCancel" type="button">취소</button>
-      <button class="btn primary" id="btnBatchStart" type="button">▶ 시작</button>
+      <button class="btn primary" id="btnBatchStart" type="button">선택한 계정으로 참여 시작</button>
     </div>
   </div>
 </div>
@@ -2846,7 +2878,7 @@ function renderAcctModal(){
   const focused = active?.dataset.pw;
   renderCredList();
   $("acctModalNote").textContent = accounts.length ? `저장된 아이디 ${accounts.length}개` : "저장된 아이디가 없습니다";
-  $("participateCount").textContent = `선택됨 ${selectedAccounts().length}개`;
+  $("participateCount").textContent = `암호 저장됨 ${accounts.filter(a => a.saved).length}개`;
   list.innerHTML = accounts.map(a => {
     const id = esc(a.account);
     return `<div class="acct-row">
@@ -2854,9 +2886,6 @@ function renderAcctModal(){
       <input type="password" data-pw="${id}" autocomplete="new-password" aria-label="${id} 비밀번호"
              placeholder="${a.saved ? "•••••• 저장됨" : "비밀번호"}">
       <label class="check"><input type="checkbox" data-save="${id}" ${a.saved ? "checked" : ""}>저장</label>
-      <label class="check" ${a.saved ? "" : 'title="비밀번호를 먼저 저장해 주세요."'}>
-        <input type="checkbox" data-pick="${id}" ${a.selected ? "checked" : ""} ${a.saved ? "" : "disabled"}>참여
-      </label>
       ${acctMapping(a)}
       <span class="acct-actions">
         <button type="button" class="btn" data-edit="${id}">수정</button>
@@ -2895,6 +2924,7 @@ async function loadAcctStats(refresh){
       ? `대상 ${stats.target}행${time ? " · " + time + " 기준" : ""}`
       : stats.error || "참여율을 조회하지 못했습니다.";
     renderAcctModal();
+    if($("batchModal").style.display === "flex") renderBatchPick();
   }catch(e){
     $("acctStatsNote").textContent = "참여율을 조회하지 못했습니다.";
   }finally{
@@ -2957,14 +2987,6 @@ function setAcctPassword(id, input, checked){
     renderAcctModal();
     banner($("acctBanner"), checked ? "이 PC에 비밀번호를 암호화해 저장했습니다." : "저장된 비밀번호를 삭제했습니다.", "info");
     refreshStatus().then(renderCredList);
-  });
-}
-
-function setParticipation(payload){
-  changeAcctOption("/api/participate-select", payload, r => {
-    const targets = new Set(r.targets);
-    accounts.forEach(a => { a.selected = targets.has(a.account); });
-    renderAcctModal();
   });
 }
 
@@ -3457,7 +3479,7 @@ async function refreshStatus(){
   if(dbs.length){ const cur = dbs.find(d => d.current); if(cur) dsel.value = cur.id; }
   /* 일괄 참여 결과 카드 + 실행 중에는 로그인·일괄 시작 버튼을 잠근다(중복 클릭 방지) */
   const batch = st.batch || {};
-  if(!gapLoaded && st.settings) setGapFields(st.settings, false);
+  if(!gapLoaded && st.settings) setGapFields(st.settings);
   renderBatch(batch);
   const busyNow = !!(st.job && st.job.running) || !!batch.running || !!autoJob.running;
   $("btnLogin").disabled = busyNow;
@@ -3717,8 +3739,8 @@ function renderBatch(b){
   }, { ok: 0, skip: 0, fail: 0 });
   updateBatchCountdown();
   $("batchSummary").textContent = (running
-      ? `대상 ${accounts.length}개(선택한 계정만) · ${results.length}개 처리됨 · `
-      : `대상 ${accounts.length}개(선택한 계정만) · 로그인 성공 ${loggedIn}개 · `)
+      ? `대상 ${accounts.length}개(체크한 계정만) · ${results.length}개 처리됨 · `
+      : `대상 ${accounts.length}개(체크한 계정만) · 로그인 성공 ${loggedIn}개 · `)
     + `응모 성공 ${totals.ok} / 스킵 ${totals.skip} / 실패 ${totals.fail}`
     + (b.error ? ` · ${b.error}` : "")
     + (b.started_at ? ` · ${b.started_at}${b.finished_at ? "~" + b.finished_at : ""}` : "");
@@ -3733,11 +3755,11 @@ function renderBatch(b){
     + '<td class="muted">' + esc(r.error || (r.stopped ? "중단됨" : "")) + '</td></tr>').join("");
 }
 
-let gapLoaded = false, gapWrites = Promise.resolve(), batchPlan = null;
+let gapLoaded = false, gapWrites = Promise.resolve(), batchPlan = null, batchPicked = new Set();
 
-function gapInput(modal){
-  const value = $(modal ? "modalGap" : "batchGap");
-  const unit = $(modal ? "modalGapUnit" : "batchGapUnit").value;
+function gapInput(){
+  const value = $("modalGap");
+  const unit = $("modalGapUnit").value;
   value.max = unit === "min" ? "60" : "3600";
   value.step = unit === "min" ? "0.5" : "0.1";
   const factor = unit === "min" ? 60 : 1;
@@ -3751,16 +3773,48 @@ function gapLabel(seconds){
   return [min ? `${min}분` : "", sec || !min ? `${sec}초` : ""].filter(Boolean).join(" ");
 }
 
-function refreshGapHint(){
-  $("batchGapHint").textContent = `= ${gapInput(false).batch_gap_sec}초 · 아이디 하나가 끝나고(로그아웃) 다음 아이디로 로그인하기 전에 쉽니다.`;
-  if(batchPlan) $("batchEstimate").textContent =
-    `예상 총 대기 시간 ${gapLabel(gapInput(true).batch_gap_sec * (batchPlan.count - 1))}`;
+/* 이번 실행에 참여할 아이디 — 비밀번호가 저장된 계정만 */
+function batchPickable(){
+  return accounts.filter(a => a.saved);
 }
 
-function setGapFields(settings, modal){
-  $(modal ? "modalGap" : "batchGap").value = settings.batch_gap_value;
-  $(modal ? "modalGapUnit" : "batchGapUnit").value = settings.batch_gap_unit;
-  if(!modal) gapLoaded = true;
+function renderBatchPick(){
+  const list = $("batchAcctList");
+  const pool = batchPickable();
+  const known = new Set(pool.map(a => a.account));
+  batchPicked = new Set(Array.from(batchPicked).filter(account => known.has(account)));
+  list.innerHTML = pool.length ? pool.map(a => {
+    const id = esc(a.account);
+    const counts = acctStats.get(a.column);
+    const rate = a.column && counts?.pct != null ? `${Number(counts.pct)}%` : "–";
+    const title = counts ? `체크 ${Number(counts.checked)} / 대상 ${Number(counts.total)}행` : "참여율 미집계";
+    return `<div class="acct-row">
+      <label class="check"><input type="checkbox" data-pick="${id}" ${batchPicked.has(a.account) ? "checked" : ""}>참여</label>
+      <span class="who">${a.label ? `<b>${esc(a.label)}</b> · ` : ""}${id}</span>
+      <span class="rate-chip ${rateClass(counts?.pct)}" title="${title}">${rate}</span>
+    </div>`;
+  }).join("") : `<p class="hint">이 PC에 비밀번호가 저장된 아이디가 없습니다. [🗂 아이디 · 비밀번호 관리]에서 비밀번호를 저장해 주세요.</p>`;
+  $("batchPickCount").textContent = `선택 ${batchPicked.size}개 / ${pool.length}개`;
+  updateBatchEstimate();
+}
+
+function updateBatchEstimate(){
+  if(!batchPlan) return;
+  const count = batchPicked.size;
+  $("batchEstimate").textContent = count > 1
+    ? `대상 ${count}개 · 예상 총 대기 시간 ${gapLabel(gapInput().batch_gap_sec * (count - 1))}`
+    : `대상 ${count}개 · 계정 사이 대기 없음`;
+}
+
+function refreshGapHint(){
+  $("batchGapHint").textContent = `= ${gapInput().batch_gap_sec}초 · 아이디 하나가 끝나고(로그아웃) 다음 아이디로 로그인하기 전에 쉽니다.`;
+  updateBatchEstimate();
+}
+
+function setGapFields(settings){
+  $("modalGap").value = settings.batch_gap_value;
+  $("modalGapUnit").value = settings.batch_gap_unit;
+  gapLoaded = true;
   refreshGapHint();
 }
 
@@ -3781,29 +3835,26 @@ async function openBatch(){
   if(!gapLoaded){
     try{
       const settings = await api("/api/settings");
-      if(!gapLoaded) setGapFields(settings, false);
+      if(!gapLoaded) setGapFields(settings);
     }catch(e){
       banner($("runBanner"), "대기 설정을 불러오지 못했습니다.", "err");
       return;
     }
   }
-  const targets = selectedAccounts();
-  if(!targets.length){
-    banner($("runBanner"), "선택된 계정이 없습니다. [🗂 아이디 · 비밀번호 관리]에서 암호를 저장하고 참여 대상을 선택해 주세요.", "err");
-    return;
-  }
+  /* 기본값은 '지난번에 고른 아이디'(저장된 참여 설정) — 이번 실행에서 다시 체크해도 된다. */
+  batchPicked = new Set(selectedAccounts().map(a => a.account));
+  batchPlan = {steps: null};
+  renderBatchPick();
   const steps = {apply: $("stepApply").checked, wish: $("stepWish").checked, win: $("stepWin").checked};
   const labels = [["apply", "응모"], ["wish", "위시 정리"], ["win", "당첨 확인"]].filter(([step]) => steps[step]);
-  if(!labels.length){ banner($("runBanner"), "실행할 단계를 하나 이상 선택해 주세요.", "err"); return; }
-  const names = targets.slice(0, 3).map(a => a.label || a.account).join(", ");
-  const extra = targets.length > 3 ? ` 외 ${targets.length - 3}개` : "";
-  batchPlan = {count: targets.length, steps};
-  $("batchTargetsNote").textContent = `대상 ${targets.length}개(선택한 계정만) · ${names}${extra}`;
+  if(!labels.length){ banner($("runBanner"), "실행할 단계를 하나 이상 선택해 주세요.", "err"); batchPlan = null; return; }
+  batchPlan = {steps};
   $("batchStepsNote").textContent = ["로그인", ...labels.map(([, label]) => label), "로그아웃", "다음 계정까지 대기"].join(" → ");
-  setGapFields(gapInput(false), true);
+  updateBatchEstimate();
   banner($("batchStartBanner"), "", "");
   $("batchModal").style.display = "flex";
-  $("modalGap").focus();
+  refreshGapHint();
+  loadAcctStats(false);
 }
 
 function closeBatch(){
@@ -3815,22 +3866,29 @@ async function startBatch(){
   if(!batchPlan) return;
   const btn = $("btnBatchStart");
   const steps = batchPlan.steps;
+  const picked = Array.from(batchPicked);
+  if(!picked.length){
+    banner($("batchStartBanner"), "참여할 아이디를 하나 이상 체크해 주세요.", "err");
+    return;
+  }
   btn.disabled = true;
   $("btnBatchCancel").disabled = true;
   try{
-    setGapFields(await persistGap(gapInput(true)), false);
+    setGapFields(await persistGap(gapInput()));
     const r = await api("/api/batch-start", {
-      steps, mode, limit: limitVal(), sort: $("sort").value,
+      steps, accounts: picked,
+      mode, limit: limitVal(), sort: $("sort").value,
       include_unknown: $("unknown").checked, notion_all: $("notionAll").checked,
       skip_wishlist: !$("wish").checked,
-      delay_min: Number($("delayMin").value || 5), delay_max: Number($("delayMax").value || 7),
-      gap_sec: gapInput(true).batch_gap_sec
+      delay_min: $("delayMin").value === "" ? 5 : Number($("delayMin").value),
+      delay_max: $("delayMax").value === "" ? 7 : Number($("delayMax").value),
+      gap_sec: gapInput().batch_gap_sec
     });
     if(!r.ok) throw new Error(r.error || "일괄 참여를 시작하지 못했습니다.");
     closeBatch();
     $("btnBatch").disabled = true;
     $("btnStop").disabled = false;
-    banner($("runBanner"), `대상 ${r.count}개(선택한 계정만)로 일괄 참여를 시작했습니다.`, "info");
+    banner($("runBanner"), `대상 ${r.count}개(체크한 계정만)로 일괄 참여를 시작했습니다.`, "info");
     logSince = 0; $("log").textContent = "";
     refreshLog();
     await refreshStatus();
@@ -3998,16 +4056,29 @@ $("statsModal").addEventListener("click", (e) => {
 $("btnBatch").onclick = openBatch;
 $("btnBatchStart").onclick = startBatch;
 $("btnBatchCancel").onclick = closeBatch;
-["batchGap", "batchGapUnit", "modalGap", "modalGapUnit"].forEach(id => {
+["modalGap", "modalGapUnit"].forEach(id => {
   $(id).addEventListener("input", refreshGapHint);
-});
-["batchGap", "batchGapUnit"].forEach(id => {
   $(id).addEventListener("change", async () => {
-    const gap = gapInput(false);
-    setGapFields(gap, false);
+    const gap = gapInput();
+    setGapFields(gap);
     try{ await persistGap(gap); }
-    catch(e){ banner($("runBanner"), e.message || "대기 설정을 저장하지 못했습니다.", "err"); }
+    catch(e){ banner($("batchStartBanner"), e.message || "대기 설정을 저장하지 못했습니다.", "err"); }
   });
+});
+$("batchPickAll").onclick = () => {
+  batchPicked = new Set(batchPickable().map(a => a.account));
+  renderBatchPick();
+};
+$("batchPickNone").onclick = () => {
+  batchPicked = new Set();
+  renderBatchPick();
+};
+$("batchAcctList").addEventListener("change", e => {
+  const id = e.target?.dataset?.pick;
+  if(id == null) return;
+  if(e.target.checked) batchPicked.add(id); else batchPicked.delete(id);
+  $("batchPickCount").textContent = `선택 ${batchPicked.size}개 / ${batchPickable().length}개`;
+  updateBatchEstimate();
 });
 $("btnLoginWindow").onclick = openLoginWindow;
 $("btnAutoClose").onclick = closeAutoModal;
@@ -4136,12 +4207,9 @@ $("btnAcctSave").onclick = saveAcct;
 $("acctValue").addEventListener("keydown", (e) => { if(e.key === "Enter"){ e.preventDefault(); saveAcct(); } });
 $("acctLabel").addEventListener("keydown", (e) => { if(e.key === "Enter"){ e.preventDefault(); saveAcct(); } });
 $("btnAcctStats").onclick = () => loadAcctStats(true);
-$("participateAll").onclick = () => setParticipation({all: true, selected: true});
-$("participateNone").onclick = () => setParticipation({all: true, selected: false});
 $("acctModalList").addEventListener("change", e => {
   const input = e.target;
   if(input.dataset.save) setAcctPassword(input.dataset.save, input.closest(".acct-row").querySelector("[data-pw]"), input.checked);
-  if(input.dataset.pick) setParticipation({account: input.dataset.pick, selected: input.checked});
   if(input.dataset.map && input.value) setAcctMapping(input.dataset.map, input.value, input);
 });
 $("acctModalList").addEventListener("keydown", e => {

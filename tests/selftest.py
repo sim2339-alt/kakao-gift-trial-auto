@@ -2895,9 +2895,12 @@ def test_wish_cleanup():
                             FakeApiResponse(503, {}), last_page])
     with patch.object(main.time, "sleep") as sleep:
         items = main.fetch_wish_list(_WishPage(SimpleNamespace(get=get)))
+    retry_urls = [call.args[0] for call in get.call_args_list[1:]]
     check("위시 조회: 타임아웃과 503은 같은 페이지에서 최대 두 번 재시도",
           items == [] and get.call_count == 4 and sleep.call_count == 2
-          and all(call.args[0].endswith("?nextKey=P2") for call in get.call_args_list[1:]))
+          and all("nextKey=P2" in url for url in retry_urls), str(retry_urls))
+    check("위시 조회: nextKey 페이지에도 size=50 을 유지",
+          all("size=50" in url for url in retry_urls), str(retry_urls))
 
     server_error = FakeApiResponse(500, {"error": {"errorCode": "UPSTREAM"}})
     get = Mock(side_effect=[next_page, server_error, server_error, server_error])
@@ -2907,16 +2910,31 @@ def test_wish_cleanup():
     error = main.get_last_wish_error()
     check("위시 조회: 빈 첫 페이지 뒤 중간 실패도 DOM 폴백 없이 중단",
           items is None and get.call_count == 4 and not partial.goto_urls
-          and all(part in error for part in ("API 2페이지", "?nextKey=P2", "HTTP 500", "UPSTREAM")), error)
+          and all(part in error for part in ("API 2페이지", "nextKey=P2", "HTTP 500", "UPSTREAM")), error)
 
     get = Mock(return_value=next_page)
-    check("위시 조회: 반복 nextKey에서 중단",
-          main.fetch_wish_list(_WishPage(SimpleNamespace(get=get))) is None
-          and get.call_count == 2 and "nextKey 반복" in main.get_last_wish_error())
-    check("위시 조회: 페이지 상한에서 원인 표시",
-          main.WISH_LIST_MAX_PAGES == 100
-          and main.fetch_wish_list(_WishPage(SimpleNamespace(get=get)), max_pages=1) is None
-          and "페이지 상한(1)" in main.get_last_wish_error())
+    result = main.fetch_wish_list(_WishPage(SimpleNamespace(get=get)))
+    check("위시 조회: 반복 nextKey는 실패가 아니라 경고 — 모은 목록으로 계속",
+          result == [] and get.call_count == 2 and "nextKey 반복" in main.get_last_wish_error()
+          and main.get_last_wish_error().startswith("경고"), main.get_last_wish_error())
+    result = main.fetch_wish_list(_WishPage(SimpleNamespace(get=get)), max_pages=1)
+    check("위시 조회: 페이지 상한도 경고 — 모은 목록으로 계속",
+          main.WISH_LIST_MAX_PAGES == 1000 and result == []
+          and "페이지 상한(1)" in main.get_last_wish_error(), main.get_last_wish_error())
+
+    # 위시가 1,000개를 넘는 계정(1,050개) — nextKey 마다 50개씩 오면 21페이지에 끝난다.
+    huge = [{"wishList": {"contents": [{"product": {"id": n * 50 + i + 1, "name": f"상품 {n}-{i}"}}
+                                       for i in range(50)], "last": n == 20}, "nextKey": f"K{n + 1}"}
+            for n in range(21)]
+    huge_api = _WishApi(pages=huge)
+    huge_items = main.fetch_wish_list(_WishPage(huge_api))
+    huge_urls = [u for (_m, u) in huge_api.calls]
+    check("위시 조회: 1,050개 계정도 21페이지에 전부 읽음(상한에 걸리지 않음)",
+          huge_items is not None and len(huge_items) == 1050 and main.get_last_wish_error() == "",
+          f"{len(huge_items or [])}개 · {main.get_last_wish_error()}")
+    check("위시 조회: 모든 페이지 요청에 size=50 유지",
+          "size=50" in huge_urls[0] and all("size=50" in url and "nextKey=K" in url
+                                          for url in huge_urls[1:]), str(huge_urls[:3]))
 
     dom_page.wait_for_selector = Mock(side_effect=TimeoutError("render wait"))
     check("위시 조회: 렌더링 대기 실패 뒤에도 DOM을 읽음",
@@ -3592,7 +3610,7 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.4", main.APP_VERSION == web_ui.APP_VERSION == "3.4")
+    check("버전: main.py와 web_ui.py 모두 3.5", main.APP_VERSION == web_ui.APP_VERSION == "3.5")
 
 
 
@@ -3655,7 +3673,7 @@ def test_wish_diagnostics():
     dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
     before = {p.name for p in dumps}
 
-    check("버전 줄: v3.4 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.4 \(.+\)$", main.version_text())),
+    check("버전 줄: v3.5 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.5 \(.+\)$", main.version_text())),
           main.version_text())
 
     # 1) 연결 오류 — 사유에 시도 주소·로그인 상태·현재 URL 이 남는다
@@ -3730,7 +3748,7 @@ def test_wish_diagnostics():
     if new_dumps:
         text = new_dumps[-1].read_text(encoding="utf-8")
         check("진단 덤프: 버전·URL·제목·로그인 폼·API 시도·대체 경로 포함",
-              all(part in text for part in ("[버전] v3.4", "현재 URL:", "페이지 제목:", "로그인 폼:",
+              all(part in text for part in ("[버전] v3.5", "현재 URL:", "페이지 제목:", "로그인 폼:",
                                            "API 시도:", "대체 경로")), text[:400])
         check("진단 덤프: 스크린샷 대신 텍스트 파일(.txt)", new_dumps[-1].suffix == ".txt")
     for path in new_dumps:
@@ -4168,6 +4186,135 @@ def test_v33_ui():
     web_ui.reset_state()
 
 
+def test_v35_ui():
+    """v3.5 — 계정 선택 모달 · 계정 간 대기(초) · 위시 1,000개 상한 · 모바일 세션 401 오판 방지"""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import web_ui
+
+    print("[v3.5] 계정 선택 모달 · 대기 단위 · 위시 상한 · 모바일 세션 검증")
+
+    # 1) 계정 간 대기 — 6분은 360초 (예전에는 서버가 '초' 값을 '분'으로 다시 읽어 3,600초 = 60분이 됐다)
+    check("v3.5 대기: 6분 = 360초", main.normalize_gap(6, "min")["batch_gap_sec"] == 360
+          and main.gap_seconds(360, "sec") == 360 and main.gap_seconds(6, "min") == 360)
+    check("v3.5 대기 표기: 360초 = 6분", main.format_gap(360) == "6분" and main.format_gap(60) == "1분")
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        settings_file = root / "state/settings.json"
+        account_file = root / "accounts.txt"
+        account_file.write_text("첫째 | a\n둘째 | b\n셋째 | c\n", encoding="utf-8")
+        with (patch.object(main, "SETTINGS_FILE", settings_file),
+              patch.object(main, "PROFILE_DIR", str(root / "profile")),
+              patch.object(main, "STATE_FILE", str(root / "session.json")),
+              patch.object(web_ui, "ROOT", root),
+              patch.object(web_ui, "accounts_path", return_value=account_file),
+              patch.object(main, "credentials_state", return_value={"ids": ["a", "b"], "count": 2, "saved": True})):
+            main.save_settings({"batch_gap_value": 6, "batch_gap_unit": "min", "participate_exclude": []})
+            web_ui.reset_state()
+            main.reset_stop()
+            captured = {}
+
+            def fake_batch(accounts, payload):
+                captured.update(accounts=list(accounts), payload=dict(payload))
+
+            with patch.object(web_ui, "_run_batch", side_effect=fake_batch):
+                reply = web_ui.start_batch({"accounts": ["c", "a"], "gap_sec": 360})
+                job = web_ui.STATE["job"].get("thread")
+                if job is not None:
+                    job.join(3)
+            check("v3.5: 모달에서 체크한 계정만 메모장 순서로 실행",
+                  reply.get("ok") is True and reply.get("count") == 1
+                  and captured.get("accounts") == ["a"], f"{reply} {captured.get('accounts')}")
+            check("v3.5: 6분 입력이 360초로 전달(60분 버그 수정)",
+                  captured["payload"].get("gap_sec") == 360, str(captured["payload"].get("gap_sec")))
+            check("v3.5: 고른 계정은 다음 기본값으로 기억",
+                  main.load_settings()["participate_exclude"] == ["b"],
+                  str(main.load_settings()["participate_exclude"]))
+
+            web_ui.reset_state()
+            main.reset_stop()
+            check("v3.5: 아무 계정도 체크하지 않으면 시작 거부",
+                  web_ui.start_batch({"accounts": []}).get("ok") is False)
+            check("v3.5: 목록 밖·암호 없는 계정은 대상이 아님",
+                  web_ui._payload_accounts({"accounts": ["c", "zz"]})[0] == []
+                  and web_ui._payload_accounts({"accounts": ["b", "a"]})[0] == ["a", "b"])
+            check("v3.5: 목록이 없으면 저장된 설정을 따름",
+                  web_ui._payload_accounts({})[0] == ["a"])   # b 는 위에서 제외됨
+            web_ui.reset_state()
+            main.reset_stop()
+
+    # 2) 화면 — 대기 입력은 '실행' 카드에서 빠지고 계정 선택 모달 안에 있다
+    html = web_ui.PAGE_HTML
+    for removed in ('id="batchGap"', 'id="batchGapUnit"', 'id="participateAll"', 'id="participateNone"'):
+        check(f"v3.5 화면에서 제거 {removed}", removed not in html)
+    for kept in ("batchGapMoved", "batchAcctList", "batchPickAll", "batchPickNone", "batchPickCount",
+                 "modalGap", "modalGapUnit", "btnBatchStart"):
+        check(f"v3.5 화면 {kept}", f'id="{kept}"' in html)
+    batch_modal = html.split('id="batchModal"', 1)[1].split("<!--", 1)[0]
+    check("v3.5: 모달 안에 계정 선택·대기 입력·시작 버튼",
+          all(part in batch_modal for part in ('id="batchAcctList"', 'id="modalGap"',
+                                               'id="btnBatchStart"', "선택한 계정으로 참여 시작")))
+    check("v3.5: 아이디 관리 모달에는 '참여' 체크박스 열이 없다",
+          'data-pick' not in html.split('id="acctModal"', 1)[1].split("<script>", 1)[0])
+    check("v3.5: 계정 선택 체크박스는 모달 목록에만", html.count("data-pick") == 1, str(html.count("data-pick")))
+    script = html.split("<script>", 1)[1]
+    check("v3.5: 배치 시작 요청에 체크한 계정 목록을 담는다",
+          "accounts: picked" in script and '"/api/batch-start"' in script)
+    check("v3.5: 대기 계산은 모달 입력만 본다", "gapInput(){" in script and '"batchGap"' not in script)
+
+    # 3) 모바일 세션 검증 — 프로필만으로 401 이면 세션 백업을 붙여 다시 확인(오판으로 코드 3 종료하던 문제)
+    class _Ctx:
+        def __init__(self):
+            self.pages = []
+            self.closed = 0
+
+        def new_page(self):
+            return _Page()
+
+        def close(self):
+            self.closed += 1
+
+    class _Page:
+        def __init__(self):
+            self.urls = []
+
+        def goto(self, url, wait_until=None, timeout=None):
+            self.urls.append(url)
+
+        def wait_for_timeout(self, ms):
+            return None
+
+    probes = [(401, ""), (200, "")]
+    with (patch.object(main, "_launch", side_effect=lambda *a, **k: _Ctx()),
+          patch.object(main, "_login_probe", side_effect=lambda ctx: probes.pop(0)),
+          patch.object(main, "_restore_state", side_effect=lambda ctx: 12) as restore,
+          patch.object(main.time, "sleep")):
+        status, err, note = main._verify_mobile_session(object())
+    check("v3.5: 프로필 401 이면 저장한 세션 쿠키를 붙여 재확인",
+          status == 200 and note.get("restored") == 12 and restore.call_count == 1, f"{status} {note}")
+
+    probes = [(401, ""), (401, ""), (200, "")]
+    with (patch.object(main, "_launch", side_effect=lambda *a, **k: _Ctx()),
+          patch.object(main, "_login_probe", side_effect=lambda ctx: probes.pop(0)),
+          patch.object(main, "_restore_state", return_value=0),
+          patch.object(main.time, "sleep")):
+        status, err, note = main._verify_mobile_session(object())
+    check("v3.5: 그래도 401 이면 신청 화면에 다시 들어가 재확인",
+          status == 200 and note.get("reentry") is True, f"{status} {note}")
+
+    with (patch.object(main, "_launch", side_effect=lambda *a, **k: _Ctx()),
+          patch.object(main, "_login_probe", return_value=(401, "")),
+          patch.object(main, "_restore_state", return_value=0),
+          patch.object(main.time, "sleep")):
+        status, err, note = main._verify_mobile_session(object())
+    check("v3.5: 끝까지 401 이면 상태를 그대로 돌려준다(경고용)", status == 401, str(status))
+    check("v3.5: 로그인 성공 뒤 검증 401 로 계정을 실패 처리하지 않는다",
+          "return 3" not in Path(main.__file__).read_text(encoding="utf-8")
+          or "verify_status == 200" in Path(main.__file__).read_text(encoding="utf-8"))
+
+
 def test_extra_wiring():
     """새 옵션·보존 목록 배선 확인 — 자동 업데이트가 사용자 파일을 덮어쓰지 않게."""
     print("[21/21] 배선 — .gitignore·업데이트 보존 목록·README 한 줄")
@@ -4356,10 +4503,11 @@ def test_v34_ui():
                 check("상태 응답에는 평문 암호와 키가 없음", '"password"' not in status and secret not in status
                       and '"settings"' in status)
 
-    for element in ("batchGap", "batchGapUnit", "batchModal", "btnBatchStart", "participateAll",
-                    "participateNone", "btnAcctStats", "acctStatsNote"):
+    for element in ("batchModal", "batchAcctList", "batchPickAll", "batchPickNone", "batchPickCount",
+                    "btnBatchStart", "modalGap", "modalGapUnit", "batchGapHint",
+                    "btnAcctStats", "acctStatsNote"):
         check(f"v3.4 화면 {element}", f'id="{element}"' in web_ui.PAGE_HTML)
-    for text in ('type="password" data-pw', "data-save", "data-pick", "data-map", "아이디 · 비밀번호 관리"):
+    for text in ('type="password" data-pw', "data-save", "data-map", "아이디 · 비밀번호 관리"):
         check(f"v3.4 계정 행 {text}", text in web_ui.PAGE_HTML)
     web_ui.reset_state()
 
@@ -4387,6 +4535,7 @@ if __name__ == "__main__":
     test_notion_stats()
     test_v33_ui()
     test_v34_ui()
+    test_v35_ui()
     test_extra_wiring()
     cleanup()
     print()
