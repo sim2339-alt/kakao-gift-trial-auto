@@ -2726,7 +2726,9 @@ def test_accounts_alarm():
               and tmp_http.is_file(), str(posted)[:150])
         second = json.loads(urllib.request.urlopen(base + "/api/accounts", timeout=10).read().decode("utf-8"))
         check("웹: 저장한 메모장을 다시 읽는다", second.get("count") == 2
-              and second["accounts"][0] == {"label": "엄마", "account": "mom@kakao.com"}, str(second.get("accounts")))
+              and {k: second["accounts"][0][k] for k in ("label", "account", "saved", "selected")}
+              == {"label": "엄마", "account": "mom@kakao.com", "saved": False, "selected": False},
+              str(second.get("accounts")))
         req2 = urllib.request.Request(base + "/api/login",
                                       data=json.dumps({"login_id": "mom@kakao.com"}).encode("utf-8"),
                                       headers={"Content-Type": "application/json"}, method="POST")
@@ -3145,7 +3147,9 @@ def test_account_crud():
         # 2) 추가
         r = web_ui.add_account("아빠", "dad@kakao.com")
         check("아이디 관리: 추가", r["ok"] is True and r["action"] == "add" and r["count"] == 3
-              and any(a == {"label": "아빠", "account": "dad@kakao.com"} for a in r["accounts"]), str(r.get("accounts")))
+              and any({k: a[k] for k in ("label", "account", "saved", "selected")}
+                      == {"label": "아빠", "account": "dad@kakao.com", "saved": False, "selected": False}
+                      for a in r["accounts"]), str(r.get("accounts")))
         check("아이디 관리: 추가해도 주석 줄은 그대로",
               "# 카카오 로그인 아이디" in tmp.read_text(encoding="utf-8-sig"))
         r = web_ui.add_account("", "dad@kakao.com")
@@ -3163,7 +3167,9 @@ def test_account_crud():
         # 3) 수정 — 줄 순서·다른 줄 보존
         r = web_ui.update_account("mom@kakao.com", "엄마", "mom2@kakao.com")
         check("아이디 관리: 수정", r["ok"] is True and r["action"] == "update"
-              and any(a == {"label": "엄마", "account": "mom2@kakao.com"} for a in r["accounts"]), str(r.get("accounts")))
+              and any({k: a[k] for k in ("label", "account", "saved", "selected")}
+                      == {"label": "엄마", "account": "mom2@kakao.com", "saved": False, "selected": False}
+                      for a in r["accounts"]), str(r.get("accounts")))
         check("아이디 관리: 수정해도 다른 아이디·주석은 그대로",
               "me@kakao.com" in tmp.read_text(encoding="utf-8-sig")
               and "# 카카오 로그인 아이디" in tmp.read_text(encoding="utf-8-sig"))
@@ -3586,7 +3592,7 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.3", main.APP_VERSION == web_ui.APP_VERSION == "3.3")
+    check("버전: main.py와 web_ui.py 모두 3.4", main.APP_VERSION == web_ui.APP_VERSION == "3.4")
 
 
 
@@ -3649,7 +3655,7 @@ def test_wish_diagnostics():
     dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
     before = {p.name for p in dumps}
 
-    check("버전 줄: v3.3 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.3 \(.+\)$", main.version_text())),
+    check("버전 줄: v3.4 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.4 \(.+\)$", main.version_text())),
           main.version_text())
 
     # 1) 연결 오류 — 사유에 시도 주소·로그인 상태·현재 URL 이 남는다
@@ -3724,7 +3730,7 @@ def test_wish_diagnostics():
     if new_dumps:
         text = new_dumps[-1].read_text(encoding="utf-8")
         check("진단 덤프: 버전·URL·제목·로그인 폼·API 시도·대체 경로 포함",
-              all(part in text for part in ("[버전] v3.3", "현재 URL:", "페이지 제목:", "로그인 폼:",
+              all(part in text for part in ("[버전] v3.4", "현재 URL:", "페이지 제목:", "로그인 폼:",
                                            "API 시도:", "대체 경로")), text[:400])
         check("진단 덤프: 스크린샷 대신 텍스트 파일(.txt)", new_dumps[-1].suffix == ".txt")
     for path in new_dumps:
@@ -4053,7 +4059,7 @@ def test_v33_ui():
               patch.object(web_ui, "check_login", return_value={"state": "ok"}),
               patch.object(main, "main", side_effect=apply),
               patch.object(main, "logout", side_effect=logout)):
-            web_ui._run_batch(accounts, {"column": "무시할 열"})
+            web_ui._run_batch(accounts, {"column": "무시할 열", "gap_sec": 0})
             log_files = sorted(p.name for p in (Path(tmp) / "logs").glob("batch_*/*.txt"))
             first_log = next((p.read_text(encoding="utf-8") for p in (Path(tmp) / "logs").glob("batch_*/01_*.txt")), "")
         main.reset_stop()
@@ -4090,15 +4096,18 @@ def test_v33_ui():
         release.wait(timeout=5)
         return 1
 
-    rows = {"accounts": [{"account": account} for account in ("a", "A", "b", "c")]}
+    rows = {"accounts": [{"account": account, "saved": account.lower() != "b"}
+                         for account in ("a", "A", "b", "c")]}
     with (TemporaryDirectory() as tmp,
           patch.object(main, "STATE_FILE", str(Path(tmp) / "state")),
           patch.object(main, "PROFILE_DIR", str(Path(tmp) / "profile")),
           patch.object(web_ui, "read_accounts", return_value=rows),
+          patch.object(main, "SETTINGS_FILE", Path(tmp) / "settings.json"),
           patch.object(main, "load_credentials",
                        side_effect=lambda login_id: {"password": "mock-password"} if login_id in ("a", "c") else None),
           patch.object(main, "run_auto_login", side_effect=paused_login),
           patch.object(main, "logout", return_value={"ok": True})):
+        main.save_settings({"batch_gap_sec": 0})
         first = web_ui.start_batch({})
         try:
             second = web_ui.start_batch({})
@@ -4176,6 +4185,185 @@ def test_extra_wiring():
         check(f"README: {word} 안내", word in readme)
 
 
+def test_v34_ui():
+    import time
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import web_ui
+
+    print("[v3.4] 계정 관리 · 참여 선택 · 대기 · 노션 열 연결")
+    cases = {"0.5분": 30, "2분": 120, "90": 90, "1.5m": 90, "30초": 30, "-1m": 0, "61m": 3600}
+    for value, seconds in cases.items():
+        check(f"대기 입력 {value}", main.parse_gap_text(value) == seconds)
+    check("대기 정규화와 표기", main.normalize_gap("0.5", "min")["batch_gap_sec"] == 30
+          and main.gap_seconds(4000, "sec") == 3600
+          and main.gap_seconds("잘못된 값", "sec") == 60
+          and main.gap_seconds(0.46, "sec") == 0.5
+          and main.format_gap(90) == "1분 30초")
+
+    web_ui.reset_state()
+    main.reset_stop()
+    secret = "secret-" + "pw"
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        settings_file = root / "state/settings.json"
+        map_file = root / "state/notion_account_map.json"
+        session_file = root / "state/session_account.json"
+        account_file = root / "accounts.txt"
+        account_file.write_text("둘째 | b\n첫째 | a\n셋째 | c\n", encoding="utf-8")
+        public_credentials = {"ids": ["a", "B"], "count": 2, "saved": True}
+        with (patch.object(main, "SETTINGS_FILE", settings_file),
+              patch.object(main, "ACCOUNT_MAP_FILE", map_file),
+              patch.object(main, "SESSION_ACCOUNT_FILE", session_file),
+              patch.object(main, "PROFILE_DIR", str(root / "profile")),
+              patch.object(main, "STATE_FILE", str(root / "session.json")),
+              patch.object(web_ui, "ROOT", root),
+              patch.object(web_ui, "accounts_path", return_value=account_file),
+              patch.object(main, "credentials_state", return_value=public_credentials)):
+            saved = main.save_settings({"batch_gap_value": 0.5, "participate_exclude": ["A"],
+                                        "ignored": True})
+            check("설정 부분 저장과 재로드", saved == main.load_settings() and saved["batch_gap_sec"] == 30
+                  and saved["participate_exclude"] == ["a"] and "ignored" not in saved)
+            settings_file.write_text("{", encoding="utf-8")
+            check("깨진 설정은 기본값", main.load_settings()["batch_gap_sec"] == 60
+                  and main.load_settings()["participate_exclude"] == [])
+            main.save_settings({"batch_gap_value": 0.5, "batch_gap_unit": "min", "participate_exclude": ["a"]})
+            main.remember_session_account("a")
+            check("세션 계정 기억", main.session_account() == "a")
+            main.logout(quiet=True)
+            check("로그아웃 시 세션 계정 제거", main.session_account() is None)
+
+            with patch.object(main, "save_credentials", return_value={"ok": True, "count": 2,
+                                                                       "password": secret}) as save:
+                reply = web_ui.save_saved_password("a", secret)
+                check("계정 암호 저장 응답", reply["ok"] and reply["count"] == 2
+                      and "masked" in reply and secret not in json.dumps(reply))
+                save.assert_called_once_with("a", secret)
+            with (patch.object(main, "save_credentials", side_effect=RuntimeError(secret)),
+                  patch.object(main, "dpapi_available", return_value=False)):
+                reply = web_ui.save_saved_password("a", secret)
+                check("계정 암호 저장 실패 응답과 로그", not reply["ok"] and "DPAPI" in reply["error"]
+                      and secret not in json.dumps(reply) and secret not in "".join(web_ui.STATE["console"]))
+
+            rows = web_ui.read_accounts()["accounts"]
+            check("계정별 저장 및 참여 상태", [(a["account"], a["saved"], a["selected"]) for a in rows]
+                  == [("b", True, True), ("a", True, False), ("c", False, False)])
+            check("배치 대상 선택 반영", web_ui.batch_targets() == ["b"])
+            changed = web_ui.participate_select("b", False)
+            check("참여 해제 저장", changed["targets"] == [] and changed["exclude"] == ["a", "b"]
+                  and main.load_settings()["participate_exclude"] == ["a", "b"])
+            check("참여 대상 0개 시작 거부", not web_ui.start_batch({})["ok"])
+            selected = web_ui.participate_select(all=True, selected=True)
+            check("참여 전체 선택과 메모장 순서", selected["exclude"] == []
+                  and selected["targets"] == web_ui.batch_targets() == ["b", "a"])
+
+            main.save_account_column("a", "메인.엽", source="nickname")
+            check("열 연결 재로드", main.account_map_column("A") == "메인.엽"
+                  and main.load_account_map()["a"]["source"] == "nickname")
+            main.save_account_column("a", "서브.오")
+            main.save_account_column("a", "메인.엽", source="run")
+            check("수동 연결 우선", main.account_map_column("a") == "서브.오"
+                  and main.load_account_map()["a"]["source"] == "manual")
+            main.save_account_column("a", "")
+            check("열 연결 해제", main.account_map_column("a") is None)
+
+            cfg = {"db_id": "db", "column": "메인.엽", "columns": ["메인.엽", "서브.오"]}
+            stats = {"ok": True, "target": 50, "columns": [{"name": "메인.엽", "pct": 98,
+                      "checked": 49, "total": 50}, {"name": "서브.오", "pct": 50, "checked": 25, "total": 50}]}
+            with (patch.object(main, "load_notion_config", return_value=cfg),
+                  patch.object(main, "notion_participation_cached", return_value=stats)):
+                mapped = web_ui.save_account_column("b", "메인.엽")
+                overview = web_ui.accounts_overview()
+                check("계정 열 API 저장과 재로드", mapped["ok"] and mapped["column"] == "메인.엽"
+                      and mapped["mapping"]["b"]["source"] == "manual" and "warning" not in mapped)
+                check("미등록 열은 경고와 함께 저장", "warning" in web_ui.save_account_column("c", "새 열"))
+                check("계정 열 API 연결 해제", "c" not in web_ui.save_account_column("c", "")["mapping"])
+                entries = {row["account"]: row for row in overview["accounts"]}
+                check("매핑된 계정만 참여율 집계", entries["b"]["pct"] == 98
+                      and entries["b"]["checked"] == 49 and entries["b"]["total"] == 50
+                      and entries["a"]["pct"] is None
+                      and set(overview["columns"]) == {"메인.엽", "서브.오"})
+
+            def run_batch(stop_during_wait):
+                web_ui.reset_state()
+                main.reset_stop()
+                calls = []
+                active = None
+                tick = 0.0
+                waits = []
+
+                def login(login_id, **kwargs):
+                    nonlocal active
+                    active = login_id
+                    calls.append(("login", active))
+                    print(f"[자동 로그인] 로그 자격 정보 검사 {secret}")
+                    return 0
+
+                def apply(argv):
+                    calls.append(("apply", active))
+                    print("[노션] 담당자 열 '서브.오'")
+                    return 0
+
+                def logout(**kwargs):
+                    calls.append(("logout", active))
+                    return {"ok": True}
+
+                def sleep(seconds):
+                    nonlocal tick
+                    tick += seconds
+                    calls.append(("wait", None))
+                    waits.append(web_ui.batch_status()["wait"])
+                    if stop_during_wait:
+                        web_ui.stop_job()
+
+                with (patch.object(main, "load_credentials", return_value={"password": secret}),
+                      patch.object(main, "run_auto_login", side_effect=login),
+                      patch.object(web_ui, "check_login", return_value={
+                          "state": "ok", "nickname": "엽", "account": {"nickname": "엽"}}),
+                      patch.object(main, "load_notion_config", return_value={
+                          "db_id": "db", "token": "ntn", "column": "메인.엽",
+                          "columns": ["메인.엽", "서브.오"]}),
+                      patch.object(main, "main", side_effect=apply),
+                      patch.object(main, "logout", side_effect=logout),
+                      patch.object(web_ui, "time", wraps=time) as clock):
+                    clock.sleep.side_effect = sleep
+                    clock.monotonic.side_effect = lambda: tick
+                    web_ui._run_batch(["a", "b"], {"gap_sec": 0.4})
+                return calls, waits, web_ui.batch_status(), "\n".join(web_ui.STATE["console"])
+
+            calls, waits, status, console = run_batch(False)
+            check("계정별 로그인·응모·로그아웃·대기 순서", calls == [
+                ("login", "a"), ("apply", "a"), ("logout", "a"), ("wait", None),
+                ("login", "b"), ("apply", "b"), ("logout", "b")], str(calls))
+            check("배치 대기 상태와 로그", len(waits) == 1 and waits[0]["next"] == "b"
+                  and waits[0]["sec"] == 0.4 and waits[0]["until"] > 0 and status["wait"] is None
+                  and "[대기]" in console and "다음 계정까지" in console)
+            check("배치 실행 로그에서 열을 학습", main.load_account_map()["a"]["source"] == "run"
+                  and main.account_map_column("a") == "서브.오"
+                  and main.account_map_column("b") == "메인.엽")
+            check("배치 로그 비밀번호 마스킹", secret not in console
+                  and all(secret not in file.read_text(encoding="utf-8")
+                          for file in root.glob("logs/batch_*/*.txt")))
+            started = time.monotonic()
+            calls, waits, status, console = run_batch(True)
+            check("대기 중 중단하면 다음 계정 전에 종료", status["stopped"] and status["wait"] is None
+                  and not status["running"] and ("login", "b") not in calls
+                  and time.monotonic() - started < 2.0)
+            main.reset_stop()
+            with patch.object(main, "credentials_state", return_value={**public_credentials, "password": secret}):
+                status = json.dumps(web_ui.api_status())
+                check("상태 응답에는 평문 암호와 키가 없음", '"password"' not in status and secret not in status
+                      and '"settings"' in status)
+
+    for element in ("batchGap", "batchGapUnit", "batchModal", "btnBatchStart", "participateAll",
+                    "participateNone", "btnAcctStats", "acctStatsNote"):
+        check(f"v3.4 화면 {element}", f'id="{element}"' in web_ui.PAGE_HTML)
+    for text in ('type="password" data-pw', "data-save", "data-pick", "data-map", "아이디 · 비밀번호 관리"):
+        check(f"v3.4 계정 행 {text}", text in web_ui.PAGE_HTML)
+    web_ui.reset_state()
+
+
 if __name__ == "__main__":
     test_filter()
     test_apply_flow()
@@ -4198,6 +4386,7 @@ if __name__ == "__main__":
     test_auto_login()
     test_notion_stats()
     test_v33_ui()
+    test_v34_ui()
     test_extra_wiring()
     cleanup()
     print()

@@ -33,6 +33,7 @@ import difflib
 import hashlib
 import http.cookiejar
 import json
+import math
 import os
 import random
 import re
@@ -51,7 +52,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.3"
+APP_VERSION = "3.4"
 # 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
 # ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
 BUILD_COMMIT_ENV = "KGT_COMMIT"
@@ -529,6 +530,10 @@ def logout(profile_dir: str | None = None, state_file: str | None = None,
     reset_session_cache()
     removed, failed = [], []
     cookies = 0
+    try:
+        forget_session_account()
+    except OSError:
+        failed.append(Path(SESSION_ACCOUNT_FILE).name)
     try:
         cookies = len(_load_state_cookies(str(sf)))
     except Exception:
@@ -1277,9 +1282,13 @@ def notion_participation(cfg: dict, transport=None, now: datetime | None = None)
             "no_deadline": no_deadline, "deadline": deadline_name, "columns": accounts}
 
 
+def _notion_stats_cache_key(cfg: dict) -> tuple:
+    return cfg.get("db_id"), hashlib.sha1(str(cfg.get("token") or "").encode("utf-8")).hexdigest()[:8]
+
+
 def notion_participation_cached(cfg: dict, transport=None, max_age: float | None = None) -> dict:
     """웹 버튼용 — 30초 안의 같은 조회는 캐시를 돌려준다(실패는 캐시하지 않는다)."""
-    key = (cfg.get("db_id"), hashlib.sha1(str(cfg.get("token") or "").encode("utf-8")).hexdigest()[:8])
+    key = _notion_stats_cache_key(cfg)
     now = time.time()
     age_limit = NOTION_STATS_CACHE_SECONDS if max_age is None else float(max_age)
     if (NOTION_STATS_CACHE.get("key") == key
@@ -1288,6 +1297,7 @@ def notion_participation_cached(cfg: dict, transport=None, max_age: float | None
         return dict(NOTION_STATS_CACHE["value"])
     result = notion_participation(cfg, transport)
     if result.get("ok"):
+        result["as_of"] = datetime.fromtimestamp(now).isoformat(timespec="seconds")
         NOTION_STATS_CACHE.update({"key": key, "at": now, "value": dict(result)})
     return result
 
@@ -2435,7 +2445,7 @@ def accounts_login_ids(path: str | Path | None = None) -> list[str]:
     target = Path(path) if path is not None else Path("accounts.txt")
     try:
         text = target.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeError):
         return []
     out, seen = [], set()
     for raw in text.splitlines():
@@ -2443,11 +2453,160 @@ def accounts_login_ids(path: str | Path | None = None) -> list[str]:
         if not line:
             continue
         account = line.split("|", 1)[1].strip() if "|" in line else line
-        if not account or account.lower() in seen:
+        if not account or account.casefold() in seen:
             continue
-        seen.add(account.lower())
+        seen.add(account.casefold())
         out.append(account)
     return out
+
+
+SETTINGS_FILE = "state/settings.json"
+ACCOUNT_MAP_FILE = "state/notion_account_map.json"
+SESSION_ACCOUNT_FILE = "state/session_account.json"
+_LOCAL_STATE_LOCK = threading.RLock()
+
+
+def _read_local_state(path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_local_state(path, data: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                     delete=False) as file:
+        pending = Path(file.name)
+    try:
+        pending.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def normalize_gap(value=1, unit="min") -> dict:
+    unit = unit if unit in ("min", "sec") else "min"
+    scale = 60 if unit == "min" else 1
+    try:
+        number = float(value) if not isinstance(value, bool) else math.nan
+    except (ValueError, TypeError, OverflowError):
+        number = math.nan
+    seconds = round(min(3600, max(0, number * scale)), 1) if math.isfinite(number) else 60
+    return {"batch_gap_value": round(seconds / scale, 10), "batch_gap_unit": unit,
+            "batch_gap_sec": seconds}
+
+
+def gap_seconds(value=1, unit="min") -> float:
+    return normalize_gap(value, unit)["batch_gap_sec"]
+
+
+def parse_gap_text(value) -> float:
+    match = re.fullmatch(r"\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*(min|sec|m|s|분|초)?\s*",
+                         str(value), re.IGNORECASE)
+    if not match:
+        raise argparse.ArgumentTypeError("대기 시간은 초 또는 단위와 함께 입력하세요(90, 1.5m, 2분).")
+    return gap_seconds(match[1], "min" if (match[2] or "").lower() in ("min", "m", "분") else "sec")
+
+
+def format_gap(seconds: float) -> str:
+    minutes, seconds = divmod(round(seconds, 1), 60)
+    if minutes and seconds:
+        return f"{int(minutes)}분 {seconds:g}초"
+    return f"{int(minutes)}분" if minutes else f"{seconds:g}초"
+
+
+def _normalize_settings(data: dict) -> dict:
+    if "batch_gap_value" in data:
+        gap = normalize_gap(data["batch_gap_value"], data.get("batch_gap_unit", "min"))
+    elif "batch_gap_sec" in data:
+        gap = normalize_gap(data["batch_gap_sec"], "sec")
+    else:
+        gap = normalize_gap()
+    excluded = data.get("participate_exclude")
+    gap["participate_exclude"] = list(dict.fromkeys(
+        key.strip().casefold() for key in excluded if isinstance(key, str) and key.strip()
+    )) if isinstance(excluded, list) else []
+    return gap
+
+
+def load_settings(path=None) -> dict:
+    return _normalize_settings(_read_local_state(path or SETTINGS_FILE))
+
+
+def save_settings(updates: dict, path=None) -> dict:
+    target = path or SETTINGS_FILE
+    with _LOCAL_STATE_LOCK:
+        current = load_settings(target)
+        if "batch_gap_sec" in updates and not {"batch_gap_value", "batch_gap_unit"} & updates.keys():
+            current.update(normalize_gap(updates["batch_gap_sec"], "sec"))
+        current.update({key: updates[key] for key in current if key in updates and key != "batch_gap_sec"})
+        result = _normalize_settings(current)
+        _write_local_state(target, result)
+        return result
+
+
+def eligible_batch_accounts(accounts) -> list[str]:
+    saved = {account.casefold() for account in credentials_state().get("ids", [])}
+    return [account for account in accounts if account.casefold() in saved]
+
+
+def selected_batch_accounts(accounts, settings=None) -> list[str]:
+    excluded = set((load_settings() if settings is None else settings)["participate_exclude"])
+    return [account for account in accounts if account.casefold() not in excluded]
+
+
+def account_map_path(path=None) -> Path:
+    return Path(path or ACCOUNT_MAP_FILE)
+
+
+def load_account_map(path=None) -> dict:
+    return {key: {field: row.get(field, "") for field in ("account", "column", "nickname", "source", "at")}
+            for key, row in _read_local_state(account_map_path(path)).items()
+            if isinstance(row, dict) and all(isinstance(row.get(field, ""), str)
+                                             for field in ("account", "column", "nickname", "source", "at"))
+            and row.get("column")}
+
+
+def save_account_column(account, column, nickname="", source="manual", path=None) -> dict:
+    account, column = account.strip(), column.strip()
+    if not account:
+        return {}
+    key = account.casefold()
+    with _LOCAL_STATE_LOCK:
+        mapping = load_account_map(path)
+        existing = mapping.get(key, {})
+        if source != "manual" and (existing.get("source") == "manual" or
+                                   (source == "nickname" and existing.get("source") == "run")):
+            return existing
+        if not column:
+            mapping.pop(key, None)
+            entry = {}
+        else:
+            entry = {"account": account, "column": column, "nickname": nickname, "source": source,
+                     "at": datetime.now().isoformat(timespec="seconds")}
+            mapping[key] = entry
+        _write_local_state(account_map_path(path), mapping)
+        return entry
+
+
+def account_map_column(account, path=None) -> str | None:
+    return load_account_map(path).get(account.strip().casefold(), {}).get("column")
+
+
+def remember_session_account(login_id: str) -> None:
+    _write_local_state(SESSION_ACCOUNT_FILE, {"login_id": login_id})
+
+
+def session_account() -> str | None:
+    saved = _read_local_state(SESSION_ACCOUNT_FILE).get("login_id")
+    return saved if isinstance(saved, str) else None
+
+
+def forget_session_account() -> None:
+    Path(SESSION_ACCOUNT_FILE).unlink(missing_ok=True)
 
 
 def _body_text(page, limit: int = 4000) -> str:
@@ -2523,6 +2682,17 @@ def _login_attempt(page, ctx, login_id: str, password: str,
 
     반환: {"ok": bool, "detail": str, "blocked": str|None, "cookies": int}
     """
+    for attempt in range(2):
+        result = _login_attempt_once(page, ctx, login_id, password, wait_seconds)
+        if not result.pop("timed_out", False) or attempt == 1:
+            return result
+        # 화면 확인만 늦었고 실제로는 로그인됐을 수 있다 — 다시 시도하기 전에 한 번 더 확인한다.
+        if _login_probe(ctx)[0] == 200:
+            return {"ok": True, "detail": "로그인 확인(HISTORY_API 200 · 확인 지연)", "blocked": None}
+        print("[자동 로그인] 로그인 확인이 늦어 한 번 다시 시도합니다.")
+
+
+def _login_attempt_once(page, ctx, login_id, password, wait_seconds) -> dict:
     try:
         page.goto(_login_url(), wait_until="domcontentloaded", timeout=60000)
     except Exception as exc:
@@ -2531,6 +2701,8 @@ def _login_attempt(page, ctx, login_id: str, password: str,
         page.bring_to_front()      # 확인 화면(2단계 인증 등)이 뜨면 사용자가 바로 볼 수 있게
     except Exception:
         pass
+    if hasattr(page, "get_by_role"):
+        _click_first(page, (r"다른 계정으로 로그인", r"계정 추가"))
     if not _fill_login_id(page, login_id):
         return {"ok": False, "detail": "로그인 화면에서 아이디 칸을 찾지 못했습니다.", "blocked": None}
     if not _fill_login_password(page, password):
@@ -2560,9 +2732,8 @@ def _login_attempt(page, ctx, login_id: str, password: str,
             page.wait_for_timeout(int(AUTO_LOGIN_POLL_SECONDS * 1000))
         except Exception:
             break
-    facts = _wish_page_facts(page)
-    return {"ok": False, "blocked": None,
-            "detail": f"{wait_seconds}초 안에 로그인이 확인되지 않았습니다(현재 URL: {facts.get('url') or '알 수 없음'})"}
+    return {"ok": False, "blocked": None, "timed_out": True,
+            "detail": f"{wait_seconds}초 안에 로그인이 확인되지 않았습니다."}
 
 
 def _save_login_state(ctx) -> str:
@@ -2611,13 +2782,27 @@ def run_auto_login(mode: str = "desktop", login_id: str = "", password: str | No
             return 1
 
     print(f"[자동 로그인] {login_id} · 비밀번호 {mask_password(password)}")
+    # 남아 있던 세션이 이 아이디의 것이 아니면(또는 어느 계정인지 모르면) 브라우저 프로필째 지우고 시작한다.
+    #   쿠키만 지우면 accounts.kakao.com 의 로컬 저장소가 남아 이전 계정으로 되돌아갈 수 있다.
+    if login_id and (session_account() or "").casefold() != login_id.casefold():
+        if Path(STATE_FILE).exists() or Path(PROFILE_DIR).exists():
+            print("[세션] 남아 있던 세션을 지우고 이 계정으로 새로 로그인합니다.")
+            logout(quiet=True)
     ok = False
-    verify_status, verify_err = None, ""
+    verify_status = None
     with sync_playwright() as p:
         ctx = _launch(p, headless=False, mode=mode)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
-            if _ensure_session(ctx):
+            existing = _ensure_session(ctx)
+            if existing and (session_account() or "").casefold() != login_id.casefold():
+                print("[세션] 남아 있던 다른 계정 세션을 지우고 새로 로그인합니다.")
+                ctx.clear_cookies()
+                Path(STATE_FILE).unlink(missing_ok=True)
+                forget_session_account()
+                reset_session_cache()
+                existing = False
+            if existing:
                 print("[자동 로그인] 이미 로그인 세션이 있습니다 — 세션만 다시 저장했습니다.")
                 _save_login_state(ctx)
                 ok = True
@@ -2630,6 +2815,7 @@ def run_auto_login(mode: str = "desktop", login_id: str = "", password: str | No
                     except Exception:
                         pass
                     saved_path = _save_login_state(ctx)
+                    remember_session_account(login_id)
                     print(f"[자동 로그인] 성공 — {result['detail']} · 세션 저장: {saved_path}")
                     ok = True
                 else:
@@ -2648,15 +2834,15 @@ def run_auto_login(mode: str = "desktop", login_id: str = "", password: str | No
             except Exception:
                 pass
             try:
-                verify_status, verify_err = _verify_mobile_session(p)
-            except Exception as exc:
-                verify_status, verify_err = "launch_error", str(exc)[:80]
+                verify_status, _ = _verify_mobile_session(p)
+            except Exception:
+                verify_status = "launch_error"
 
     if ok:
         if verify_status == 200:
             print("  - [검증] 신청 화면(모바일 모드)에서도 세션 유지 확인 (HISTORY_API 200)")
         elif verify_status == "launch_error":
-            print(f"  - [안내] 신청 화면 검증은 건너뜀({verify_err}).")
+            print("  - [안내] 신청 화면 검증은 건너뜁니다.")
         else:
             print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않습니다(HTTP {verify_status}).")
             return 3
@@ -2726,6 +2912,8 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
         # 아이디 미리 채우기 — 실패해도 아래 로그인 대기 흐름은 그대로 이어집니다.
         _fill_login_id(page, login_id)
 
+        # 수동 로그인은 QR 등으로 어떤 계정을 사용했는지 확정할 수 없다.
+        forget_session_account()
         ok, checks = _wait_for_login(page, ctx, LOGIN_WAIT_SECONDS)
 
         if ok:
@@ -4322,11 +4510,57 @@ def _prepare_apply_candidates(args, mode: str) -> tuple[list, list, int]:
     return candidates, held, 0
 
 
+def _run_cli_batch(argv: list, gap: float) -> int:
+    accounts = selected_batch_accounts(eligible_batch_accounts(accounts_login_ids()))
+    if not accounts:
+        print("[일괄] 선택된 계정이 없습니다. 아이디 · 비밀번호 관리에서 참여 대상을 선택해 주세요.")
+        return 1
+    apply_argv = []
+    remaining = iter(argv)
+    for arg in remaining:
+        if arg == "--gap":
+            next(remaining, None)
+        elif arg not in ("--auto-participate-all", "--batch-all") and not arg.startswith("--gap="):
+            apply_argv.append(arg)
+    if not any(arg == "--limit" or arg.startswith("--limit=") for arg in apply_argv):
+        pending = "--notion-pending" in apply_argv or "--only-notion-unchecked" in apply_argv
+        apply_argv.extend(("--limit", str(LIMIT_DEFAULT_UNCHECKED if pending else LIMIT_DEFAULT)))
+
+    results = []
+    interrupted = False
+    try:
+        for index, account in enumerate(accounts):
+            success = False
+            try:
+                if run_auto_login(login_id=account) == 0:
+                    success = main(apply_argv) == 0
+            except (Exception, SystemExit) as exc:
+                print(f"[일괄] {account} 처리 중 오류({type(exc).__name__}: {str(exc)[:120]})")
+            finally:
+                cleared = logout().get("ok")
+                results.append((account, success and cleared))
+            if not cleared:
+                break
+            if gap and index + 1 < len(accounts):
+                print(f"[대기] 다음 계정까지 약 {format_gap(gap)} 대기합니다 — {accounts[index + 1]}")
+                time.sleep(gap)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("[일괄] 사용자 중단")
+    finally:
+        for account, success in results:
+            print(f"[일괄] {account} — {'성공' if success else '실패'}")
+    return 130 if interrupted else int(not all(success for _, success in results))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="카카오 선물하기 체험단 자동 신청 (모바일 에뮬레이션)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    ap.add_argument("--auto-participate-all", "--batch-all", action="store_true",
+                    help="저장된 암호가 있는 선택 계정으로 차례로 실행")
+    ap.add_argument("--gap", type=parse_gap_text, help="계정 사이 대기(예: 90, 1.5m, 2분)")
     ap.add_argument("--login", action="store_true", help="최초 1회 카카오 로그인 후 세션 저장")
     ap.add_argument("--login-mobile", action="store_true",
                     help="--login 과 함께: 모바일(iPhone) 화면에서 로그인 (데스크톱 로그인으로 세션이 안 잡힐 때)")
@@ -4374,6 +4608,7 @@ def main(argv=None) -> int:
                     help="노션 연동 설정(notion_secret.json)을 대화형으로 만들고 종료")
     ap.add_argument("--no-notion", dest="no_notion", action="store_true",
                     help="노션 기록을 끄고 CSV 만 저장")
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args(argv)
     reset_stop()      # 새 실행 — 이전 중단 요청을 지운다
     print(version_text())    # 실행 로그 맨 위: 구버전으로 도는지 바로 알 수 있게
@@ -4381,6 +4616,10 @@ def main(argv=None) -> int:
     if not args.steps:
         print("[중단] 실행할 단계가 없습니다. 체크박스를 하나 이상 선택해 주세요.")
         return 2
+
+    if args.auto_participate_all:
+        gap = args.gap if args.gap is not None else load_settings()["batch_gap_sec"]
+        return _run_cli_batch(argv, gap)
 
     if args.logout:
         return 0 if logout().get("ok") else 1

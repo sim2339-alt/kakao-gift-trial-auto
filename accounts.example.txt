@@ -15,3 +15,5 @@
 # 나 | myid@kakao.com
 # 엄마 | mom@kakao.com
 # 서브 | 010-1234-5678   # 전화번호 로그인
+
+# 참여 제외 목록과 계정 사이 대기 시간은 이 PC의 state/settings.json 에 저장됩니다.

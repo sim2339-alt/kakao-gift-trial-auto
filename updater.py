@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""카카오 체험단 자동 신청 — 자동 업데이트(v3.3).
+"""카카오 체험단 자동 신청 — 자동 업데이트(v3.4).
 
 두 가지 방식:
  1) 이 폴더가 git 저장소(.git 있음)면  → git pull --ff-only
@@ -35,6 +35,7 @@ KEEP_TOP = {
     "kakao_winners.json",      # 당첨 기록
     "kakao_profile",           # 브라우저 프로필(로그인 세션)
     "credentials.dat",         # 자동 로그인 암호(DPAPI 암호문 · 이 PC 전용)
+    "state",                   # 계정 대기·참여 선택·노션 열 연결
     "logs",                    # 실행 로그·진단 덤프
     "dumps",                   # 화면 덤프
 }

@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import random
 import re
@@ -54,7 +55,7 @@ def now_text() -> str:
 # ---------------------------------------------------------------------------
 def _batch_state() -> dict:
     return {"running": False, "stop": False, "results": [], "started_at": None,
-            "finished_at": None, "stopped": False, "error": None, "accounts": [], "summary": None}
+            "finished_at": None, "stopped": False, "error": None, "accounts": [], "summary": None, "wait": None}
 
 
 STATE = {
@@ -210,6 +211,14 @@ def read_accounts() -> dict:
     except Exception as exc:
         return {"ok": False, **base, "error": f"메모장을 읽지 못했습니다({type(exc).__name__})."}
     accounts = parse_accounts(text)
+    saved = {account.casefold() for account in main.eligible_batch_accounts(row["account"] for row in accounts)}
+    selected = set(main.selected_batch_accounts(saved))
+    mapping = main.load_account_map()
+    for row in accounts:
+        key = row["account"].casefold()
+        entry = mapping.get(key) or {}
+        row.update(saved=key in saved, selected=key in selected,
+                   column=entry.get("column") or None, column_source=entry.get("source"))
     return {"ok": True, **base, "accounts": accounts, "count": len(accounts), "text": text}
 
 
@@ -558,6 +567,9 @@ def apply_auto_column(login=None, columns=None, trigger: str = "login") -> dict 
 
     detail = main.match_notion_column_detail(nick, cols, account_id=sig)
     column = detail.get("column")
+    login_id = main.session_account()
+    if login_id and column and (detail.get("score") or 0) > 0:
+        learn_account_column(login_id, column, nick, "nickname")
     if not column:
         add_line(f"[자동 선택] 카카오 계정 '{nick}' — {detail.get('reason') or '맞는 담당자 열 없음'}"
                  + (f" 저장된 열 '{current}'을(를) 그대로 씁니다." if current else ""))
@@ -867,7 +879,7 @@ def check_login() -> dict:
     with STATE["lock"]:
         STATE["login"] = state
         STATE["login_checked_at"] = now_text()
-    if state.get("state") == "ok":
+    if state.get("state") == "ok" and not STATE["batch"]["running"]:
         apply_auto_column(login=state, trigger="login")
     return state
 
@@ -921,6 +933,66 @@ def notion_stats(refresh: bool = False) -> dict:
     else:
         add_line(f"[참여율] {res.get('error')}")
     return res
+
+
+def _accounts_with_stats(rows: list, stats: dict) -> list:
+    by_column = {column["name"]: column for column in stats.get("columns", [])}
+    mapping = main.load_account_map()
+    accounts = []
+    for row in rows:
+        entry = mapping.get(row["account"].casefold(), {})
+        column = entry.get("column")
+        counts = by_column.get(column, {})
+        accounts.append({**row, "column": column, "column_source": entry.get("source"),
+                         **{name: counts.get(name) for name in ("pct", "checked", "total")}})
+    return accounts
+
+
+def _known_account_columns(stats: dict) -> list[str]:
+    cfg = main.load_notion_config() or {}
+    return list(dict.fromkeys(value for value in [
+        *[column["name"] for column in stats.get("columns", [])],
+        *(STATE.get("columns") or cfg.get("columns") or []),
+    ] if value))
+
+
+def accounts_overview(refresh: bool = False) -> dict:
+    rows = read_accounts()
+    stats = notion_stats(refresh)
+    return {"ok": rows["ok"], "accounts": _accounts_with_stats(rows["accounts"], stats),
+            "columns": _known_account_columns(stats), "stats": stats}
+
+
+def _cached_account_stats() -> dict:
+    cfg = main.load_notion_config()
+    if not cfg:
+        return {}
+    cache = main.NOTION_STATS_CACHE
+    if cache.get("key") == main._notion_stats_cache_key(cfg):
+        return cache.get("value") or {}
+    return {}
+
+
+def save_account_column(account, column) -> dict:
+    account = normalize_login_id(account)
+    if not account or not isinstance(column, str):
+        return {"ok": False, "error": "아이디와 담당자 열을 확인해 주세요."}
+    column = column.strip()
+    try:
+        main.save_account_column(account, column)
+    except OSError:
+        return {"ok": False, "error": "계정과 담당자 열 연결을 저장하지 못했습니다."}
+    result = {"ok": True, "mapping": main.load_account_map(), "account": account, "column": column}
+    if column and column not in _known_account_columns(_cached_account_stats()):
+        result["warning"] = "현재 담당자 열 목록에 없는 이름을 저장했습니다."
+    return result
+
+
+def learn_account_column(account, column, nickname, source) -> None:
+    try:
+        main.save_account_column(account, column, nickname=nickname, source=source)
+    except OSError:
+        add_line("[노션] 계정과 담당자 열 연결을 저장하지 못했습니다.")
 
 
 # ---------------------------------------------------------------------------
@@ -978,15 +1050,18 @@ def start_auto_login(login_id: str = "", password: str = "", save: bool = False)
     add_line(f"[자동 로그인] {login_id} 로 로그인을 시작합니다" + (" · 성공하면 이 PC에만 암호 저장" if save else ""))
 
     def run():
-        writer = LineWriter(add_line)
+        secret = password
+        if not secret:
+            secret = (main.load_credentials(login_id) or {}).get("password", "")
+        writer = LineWriter(lambda line: add_line(line.replace(secret, "●●●●") if secret else line))
         rc = -1
         old_stdin = sys.stdin
         try:
             sys.stdin = io.StringIO("")      # 웹에서는 getpass 로 묻지 않는다
             with contextlib.redirect_stdout(writer):
-                rc = main.run_auto_login(login_id=login_id, password=password or None, save=save)
+                rc = main.run_auto_login(login_id=login_id, password=secret or None, save=save)
         except Exception as exc:
-            add_line(f"[자동 로그인] 오류: {type(exc).__name__}: {str(exc)[:140]}")
+            add_line(f"[자동 로그인] 오류: {type(exc).__name__}")
         finally:
             sys.stdin = old_stdin
             writer.flush()
@@ -1001,6 +1076,21 @@ def start_auto_login(login_id: str = "", password: str = "", save: bool = False)
         STATE["auto"]["thread"] = thread
     thread.start()
     return {"ok": True, "login_id": login_id, "save": save}
+
+
+def save_saved_password(login_id: str, password: str) -> dict:
+    login_id = normalize_login_id(login_id)
+    if not login_id or not isinstance(password, str) or not password:
+        return {"ok": False, "error": "아이디와 비밀번호를 입력해 주세요."}
+    try:
+        result = main.save_credentials(login_id, password)
+    except Exception:
+        result = {"ok": False}
+    if result.get("ok"):
+        return {"ok": True, "count": result.get("count", 0), "masked": main._mask_login_id(login_id)}
+    error = ("이 PC(Windows)에서만 DPAPI로 암호를 저장할 수 있습니다."
+             if not main.dpapi_available() else "암호를 저장하지 못했습니다.")
+    return {"ok": False, "error": error}
 
 
 def delete_saved_password(login_id: str = "") -> dict:
@@ -1285,7 +1375,9 @@ def api_status() -> dict:
     return {
         "version": APP_VERSION,
         "login": {**login, "checked_at": checked_at},
-        "credential": main.credentials_state(),
+        "credential": {key: value for key, value in main.credentials_state().items()
+                       if key in ("saved", "login_id", "masked", "file", "dpapi", "ids", "count")},
+        "settings": main.load_settings(),
         "batch": batch_status(),
         "auto_login": {"running": auto_running, "login_id": auto.get("login_id"),
                         "started_at": auto.get("started_at")},
@@ -1505,16 +1597,51 @@ def _run_main_collect(argv: list, sink=None) -> tuple[int, list[str]]:
     return rc, lines
 
 
-def batch_targets() -> list[str]:
-    targets, seen = [], set()
-    for row in read_accounts().get("accounts", []):
+def _eligible_accounts(rows) -> list[str]:
+    eligible = []
+    seen = set()
+    for row in rows:
         account = row["account"]
         key = account.casefold()
-        if key not in seen:
+        if key not in seen and row["saved"]:
+            eligible.append(account)
             seen.add(key)
-            if main.load_credentials(account):
-                targets.append(account)
-    return targets
+    return eligible
+
+
+def batch_targets() -> list[str]:
+    return main.selected_batch_accounts(_eligible_accounts(read_accounts()["accounts"]))
+
+
+def participate_select(account="", selected=True, all=False) -> dict:
+    if not isinstance(selected, bool):
+        return {"ok": False, "error": "참여 선택 값을 확인해 주세요."}
+    eligible = _eligible_accounts(read_accounts()["accounts"])
+    key = normalize_login_id(account).casefold()
+    keys = {item.casefold() for item in eligible}
+    if all is not True and key not in keys:
+        return {"ok": False, "error": "아이디 목록에 있고 저장된 암호가 있는 계정만 선택할 수 있습니다."}
+    try:
+        with main._LOCAL_STATE_LOCK:
+            excluded = set(main.load_settings()["participate_exclude"])
+            if all is True:
+                excluded = set() if selected else excluded | keys
+            elif selected:
+                excluded.discard(key)
+            else:
+                excluded.add(key)
+            settings = main.save_settings({"participate_exclude": sorted(excluded)})
+    except OSError:
+        return {"ok": False, "error": "참여 대상을 저장하지 못했습니다."}
+    targets = main.selected_batch_accounts(eligible, settings)
+    return {"ok": True, "exclude": settings["participate_exclude"], "targets": targets, "count": len(targets)}
+
+
+def save_batch_settings(payload: dict) -> dict:
+    try:
+        return main.save_settings(payload)
+    except OSError:
+        return {"ok": False, "error": "실행 설정을 저장하지 못했습니다."}
 
 
 def start_batch(payload: dict) -> dict:
@@ -1526,14 +1653,15 @@ def start_batch(payload: dict) -> dict:
             return {"ok": False, "error": blocked}
         accounts = batch_targets()
         if not accounts:
-            return {"ok": False, "error": "이 PC에 암호가 저장된 계정이 없습니다 — "
-                    "[로그인]에서 비밀번호를 한 번 입력하고 '이 PC에만 암호화 저장'을 체크해 주세요."}
+            return {"ok": False, "error": "선택된 계정이 없습니다. [🗂 아이디 · 비밀번호 관리]에서 암호를 저장하고 참여 대상을 선택해 주세요."}
 
         main.reset_stop()
         started_at = now_text()
         batch = _batch_state()
         batch.update(running=True, started_at=started_at, accounts=accounts)
-        thread = threading.Thread(target=_run_batch, args=(accounts, dict(payload)),
+        gap = (main.gap_seconds(payload.get("gap_sec")) if payload.get("gap_sec") is not None
+               else main.load_settings()["batch_gap_sec"])
+        thread = threading.Thread(target=_run_batch, args=(accounts, {**payload, "gap_sec": gap}),
                                   daemon=True, name="batch-job")
         STATE.update(batch=batch, console=[], summary=None, phase="running", started_at=started_at,
                      finished_at=None, job={"kind": "batch", "thread": thread, "argv": []})
@@ -1552,7 +1680,7 @@ def batch_status() -> dict:
     with STATE["lock"]:
         batch = STATE["batch"]
         return {**{key: batch[key] for key in ("running", "stopped", "started_at",
-                                              "finished_at", "summary", "error")},
+                                              "finished_at", "summary", "error", "wait")},
                 "accounts": list(batch["accounts"]), "results": [dict(row) for row in batch["results"][:50]]}
 
 
@@ -1576,13 +1704,14 @@ def _batch_account(account: str, payload: dict, result: dict, log_file=None) -> 
         lines.append(line)
         add_line(line)
 
-    writer = LineWriter(collect)
     cred = None
     try:
         cred = main.load_credentials(account)
         if not cred:
             result["error"] = "저장된 암호 없음"
             return
+        secret = cred["password"]
+        writer = LineWriter(lambda line: collect(line.replace(secret, "●●●●") if secret else line))
         try:
             with contextlib.redirect_stdout(writer):
                 rc = main.run_auto_login(login_id=account, password=cred["password"], save=False)
@@ -1597,17 +1726,35 @@ def _batch_account(account: str, payload: dict, result: dict, log_file=None) -> 
                     break
             result.update(rc=rc, error=f"로그인 실패(코드 {rc})" + (f" — {reason[:140]}" if reason else ""))
             return
-        if check_login().get("state") != "ok":
+        login = check_login()
+        if login.get("state") != "ok":
             result["error"] = "로그인 세션을 확인하지 못했습니다."
             return
         result["login"] = True
         if _batch_stop_requested():
             return
-        argv = build_argv({**payload, "column": None})
+        nick = _login_nickname(login)
+        cfg = main.load_notion_config() or {}
+        columns = STATE.get("columns") or cfg.get("columns") or []
+        column = main.account_map_column(account)
+        if not column and nick and columns:
+            detail = main.match_notion_column_detail(nick, columns)
+            if detail.get("column") and (detail.get("score") or 0) > 0:
+                column = detail["column"]
+                learn_account_column(account, column, nick, "nickname")
+        if column:
+            collect(f"[노션] {account} → 담당자 열 '{column}' 에 기록합니다.")
+        argv = build_argv({**payload, "column": column})
         if _batch_stop_requested():
             return
         collect(f"[2/3] 자동 신청 실행 — python main.py {' '.join(argv)}")
+        apply_start = len(lines)
         rc, _ = _run_main_collect(argv, sink=collect)
+        for line in reversed(lines[apply_start:] if column else []):
+            matched = re.search(r"담당자 열 '([^']+)'", line)
+            if matched:
+                learn_account_column(account, matched[1], nick, "run")
+                break
         result.update(_parse_summary(lines), rc=rc)
         if rc != 0:
             result["error"] = f"자동 신청 실패(코드 {rc})"
@@ -1623,10 +1770,34 @@ def _batch_account(account: str, payload: dict, result: dict, log_file=None) -> 
             _batch_logout()
 
 
+def _wait_for_batch_account(batch: dict, seconds: float, account: str) -> None:
+    deadline = time.monotonic() + seconds
+    with STATE["lock"]:
+        batch["wait"] = {"until": time.time() + seconds, "sec": seconds, "next": account}
+    try:
+        add_line(f"[대기] 다음 계정까지 약 {main.format_gap(seconds)} 대기합니다 — {account} (로그아웃한 뒤 쉽니다).")
+        previous = math.ceil(seconds)
+        while not _batch_stop_requested():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            current = math.ceil(remaining)
+            if current < previous and (current % 10 == 0 or current <= 3):
+                add_line(f"[대기] 다음 계정까지 약 {main.format_gap(current)} 남았습니다.")
+            previous = current
+            time.sleep(min(0.5, remaining))
+        if not _batch_stop_requested():
+            add_line(f"[대기] 끝 — {account} 로그인을 시작합니다.")
+    finally:
+        with STATE["lock"]:
+            batch["wait"] = None
+
+
 def _run_batch(accounts: list, payload: dict) -> None:
     with STATE["lock"]:
         batch = STATE["batch"]
-        batch["accounts"] = list(accounts)
+        batch.update(accounts=list(accounts), running=True)
+    gap = main.gap_seconds(payload.get("gap_sec", main.load_settings()["batch_gap_sec"]), "sec")
     totals = {"ok": 0, "skip": 0, "fail": 0}
     succeeded = 0
     error = None
@@ -1636,7 +1807,7 @@ def _run_batch(accounts: list, payload: dict) -> None:
     except OSError:
         log_dir = None
     try:
-        add_line(f"[일괄] 저장된 암호 계정 {len(accounts)}개 — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
+        add_line(f"[일괄] 대상 {len(accounts)}개(선택한 계정만) — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
         if log_dir is not None:
             add_line(f"[일괄] 계정별 로그: {log_dir.relative_to(ROOT)} 폴더 (01_계정.txt 형식)")
         # 자동 로그인은 기존 세션을 재사용하므로 첫 계정도 새로운 세션에서 시작한다.
@@ -1673,8 +1844,10 @@ def _run_batch(accounts: list, payload: dict) -> None:
                     pair = totals.setdefault(key, [0, 0])
                     pair[0] += result[key][0]
                     pair[1] += result[key][1]
-            if error:
+            if error or _batch_stop_requested():
                 break
+            if gap and index < len(accounts):
+                _wait_for_batch_account(batch, gap, accounts[index])
     except (Exception, SystemExit) as exc:
         error = f"일괄 신청 중 오류({type(exc).__name__})"
     finally:
@@ -1882,6 +2055,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(log_payload(since))
         elif path == "/api/accounts":
             self._json(read_accounts())
+        elif path == "/api/settings":
+            self._json(main.load_settings())
         elif path == "/api/wish-status":
             q = urllib.parse.parse_qs(parsed.query)
             try:
@@ -1947,7 +2122,17 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/check-login":
             self._json({"ok": True, **check_login()})
         elif path == "/api/notion-stats":
-            self._json(notion_stats(bool(payload.get("refresh"))))
+            overview = accounts_overview(bool(payload.get("refresh")))
+            self._json({**overview["stats"], "stats": overview["stats"], "accounts": overview["accounts"],
+                        "account_columns": overview["columns"]})
+        elif path == "/api/settings-save":
+            self._json(save_batch_settings(payload))
+        elif path == "/api/participate-select":
+            self._json(participate_select(payload.get("account"), payload.get("selected"), payload.get("all")))
+        elif path == "/api/account-column":
+            self._json(save_account_column(payload.get("account"), payload.get("column")))
+        elif path == "/api/credentials-save":
+            self._json(save_saved_password(payload.get("login_id"), payload.get("password")))
         elif path == "/api/auto-login":
             self._json(start_auto_login(payload.get("login_id") or "",
                                         payload.get("password") or "",
@@ -2139,7 +2324,15 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .rate-chip.mid{background:#fff6e3;border-color:#f0d9a4;color:#8a6400}
   .rate-chip.low{background:#fdeaea;border-color:#f2c2c2;color:#a52525}
   .rate-chip.none{background:#f1f2f4;border-color:#e1e3e8;color:#6b7280}
-  .modal.wide{max-width:640px}
+  .modal.wide{max-width:980px}
+  .acct-row{flex-wrap:wrap;justify-content:flex-start}
+  .acct-row .who{flex:1 1 130px}
+  .acct-row input[data-pw]{flex:1 1 120px;width:120px;min-width:0}
+  .acct-row select{max-width:150px}
+  .acct-row .check,.acct-row .rate-chip{white-space:nowrap}
+  .acct-map{display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
+  @media(max-width:540px){.acct-row .who{flex-basis:100%}}
+  /* v3.4 — 계정별 비밀번호·참여 선택·노션 열/참여율 한 줄, 계정 간 대기 모달 */
   /* v3.3 — 접힌 당첨 기록 · 탭 · 저장된 암호 목록 */
   button.win-head{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
         font:inherit;font-size:14px;font-weight:700;color:var(--text);background:transparent;border:0;
@@ -2180,9 +2373,9 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <label class="field">저장된 아이디 (accounts.txt)
         <select id="loginId"><option value="">(확인 중…)</option></select>
       </label>
-      <button class="btn" id="btnManageAccounts" type="button">🗂 아이디 관리</button>
+      <button class="btn" id="btnManageAccounts" type="button">🗂 아이디 · 비밀번호 관리</button>
     </div>
-    <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있습니다. <b>[🗂 아이디 관리]</b> 하나에 목록 추가·수정·삭제와 <b>메모장 편집</b>이 모두 들어 있습니다. <b>[🔑 로그인]</b>은 고른 아이디로 로그인하고, 저장된 암호가 없을 때만 비밀번호를 묻습니다.</p>
+    <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있습니다. <b>[🗂 아이디 · 비밀번호 관리]</b> 하나에 목록 추가·수정·삭제와 <b>메모장 편집</b>이 모두 들어 있습니다. <b>[🔑 로그인]</b>은 고른 아이디로 로그인하고, 저장된 암호가 없을 때만 비밀번호를 묻습니다.</p>
     <p class="hint" id="credHint" style="margin-top:-4px"></p>
     <div class="banner" id="accountsBanner"></div>
     <details class="admin" id="acctAdvanced">
@@ -2281,6 +2474,15 @@ PAGE_HTML = r"""<!DOCTYPE html>
 
   <section class="card">
     <h2>실행</h2>
+    <div class="row">
+      <label class="field">계정 간 대기
+        <input id="batchGap" type="number" value="1" min="0" max="60" step="0.5">
+      </label>
+      <label class="field">단위
+        <select id="batchGapUnit"><option value="min">분</option><option value="sec">초</option></select>
+      </label>
+    </div>
+    <p class="hint" id="batchGapHint">= 60초 · 아이디 하나가 끝나고(로그아웃) 다음 아이디로 로그인하기 전에 쉽니다.</p>
     <div class="row">
       <button class="btn primary" id="btnStart">자동 신청 시작</button>
       <button class="btn danger" id="btnStop" disabled>중단</button>
@@ -2389,7 +2591,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <p class="hint">클릭하거나 <b>↑</b>/<b>↓</b> 이동 · <b>1~9</b> 바로 선택 · <b>Enter</b> 열기 · <b>Esc</b> 닫기. 고른 아이디는 로그인 창 아이디 칸에 미리 채워지고 커서는 비밀번호 칸으로 갑니다.</p>
     <div class="modal-list acct-grid" id="loginModalList"></div>
     <div class="modal-foot">
-      <button class="btn" id="btnLoginManage" type="button">🗂 아이디 관리</button>
+      <button class="btn" id="btnLoginManage" type="button">🗂 아이디 · 비밀번호 관리</button>
       <button class="btn" id="btnLoginNoId" type="button">(아이디 입력 없이 그냥 열기)</button>
       <button class="btn" id="btnLoginModalClose" type="button">닫기</button>
     </div>
@@ -2428,13 +2630,20 @@ PAGE_HTML = r"""<!DOCTYPE html>
 <!-- 아이디 관리 팝업: 목록 추가·수정·삭제 + 메모장 편집 + 저장된 암호 삭제 -->
 <div class="modal-back" id="acctModal" role="dialog" aria-modal="true" aria-labelledby="acctModalTitle">
   <div class="modal wide">
-    <h3 id="acctModalTitle" tabindex="-1">🗂 아이디 관리</h3>
+    <h3 id="acctModalTitle" tabindex="-1">🗂 아이디 · 비밀번호 관리</h3>
     <p class="hint">여기서 고친 내용은 <code>accounts.txt</code> 에 바로 저장됩니다(이 PC에만 · 깃허브에 올라가지 않음).</p>
     <div class="tabs" role="tablist">
       <button type="button" id="tabAcctList" class="on" role="tab">목록</button>
       <button type="button" id="tabAcctNote" role="tab">메모장 편집</button>
     </div>
     <div id="paneAcctList">
+      <div class="row">
+        <button class="btn" id="participateAll" type="button">전체 선택</button>
+        <button class="btn" id="participateNone" type="button">전체 해제</button>
+        <span id="participateCount" class="muted"></span>
+        <button class="btn" id="btnAcctStats" type="button">🔄 참여율 새로고침</button>
+        <span id="acctStatsNote" class="muted" aria-live="polite"></span>
+      </div>
       <div class="modal-list" id="acctModalList"></div>
       <div class="row" style="margin-top:10px">
         <label class="field">표시명·메모 <span class="muted">(선택)</span>
@@ -2460,12 +2669,34 @@ PAGE_HTML = r"""<!DOCTYPE html>
       </div>
       <p class="hint">저장할 때 이전 내용은 <code>accounts.txt.bak</code> 로 1부 백업됩니다.</p>
     </div>
-    <p class="hint" style="margin:14px 0 6px"><b>이 PC에 저장된 암호</b> <span class="muted" id="credListNote"></span></p>
+    <p class="hint" id="credListHeading" hidden style="margin:14px 0 6px"><b>아이디 목록 밖에 저장된 암호</b> <span class="muted" id="credListNote"></span></p>
     <div class="cred-list" id="credList"></div>
     <div class="banner" id="acctBanner"></div>
     <div class="modal-foot">
       <span class="muted" id="acctModalNote"></span>
       <button class="btn" id="btnAcctClose" type="button">닫기</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-back" id="batchModal" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
+  <div class="modal">
+    <h3 id="batchModalTitle">▶ 자동로그인 모두 참여</h3>
+    <p id="batchTargetsNote"></p>
+    <p class="hint" id="batchStepsNote"></p>
+    <div class="row">
+      <label class="field">계정 간 몇 분 텀을 둘까요?
+        <input id="modalGap" type="number" min="0" value="1" step="0.5">
+      </label>
+      <label class="field">단위
+        <select id="modalGapUnit"><option value="min">분</option><option value="sec">초</option></select>
+      </label>
+    </div>
+    <p class="hint" id="batchEstimate"></p>
+    <div class="banner" id="batchStartBanner"></div>
+    <div class="modal-foot">
+      <button class="btn" id="btnBatchCancel" type="button">취소</button>
+      <button class="btn primary" id="btnBatchStart" type="button">▶ 시작</button>
     </div>
   </div>
 </div>
@@ -2543,7 +2774,8 @@ function lsSet(key, val){
 let accounts = [];
 
 function renderAccounts(r){
-  accounts = (r && r.accounts) || [];
+  const previous = new Map(accounts.map(a => [a.account, a]));
+  accounts = ((r && r.accounts) || []).map(a => ({...previous.get(a.account), ...a}));
   const sel = $("loginId");
   const saved = lsGet(LOGIN_ID_KEY, null);
   const known = accounts.some(a => a.account === (saved || ""));
@@ -2591,30 +2823,162 @@ function resetAcctForm(){
   $("btnAcctCancelEdit").style.display = "none";
 }
 
-function renderAcctModal(){
-  $("acctModalNote").textContent = accounts.length ? `저장된 아이디 ${accounts.length}개` : "저장된 아이디가 없습니다";
-  $("acctModalList").innerHTML = accounts.map(a =>
-    '<div class="acct-row"><span class="who">' + (a.label ? `<b>${esc(a.label)}</b> · ` : "") + esc(a.account) + '</span>'
-    + '<span class="acct-actions"><button type="button" class="btn" data-edit="' + esc(a.account) + '">수정</button>'
-    + '<button type="button" class="btn danger" data-del="' + esc(a.account) + '">삭제</button></span></div>').join("");
+let acctColumns = [], acctStats = new Map(), acctWrite = false, acctRevision = 0;
+
+function acctMapping(a){
+  const id = esc(a.account);
+  const counts = acctStats.get(a.column);
+  const rate = a.column && counts?.pct != null
+    ? `${Number(counts.pct)}% (${Number(counts.checked)}/${Number(counts.total)})` : "–";
+  const title = counts ? `체크 ${Number(counts.checked)} / 대상 ${Number(counts.total)}행` : "참여율 미집계";
+  const choices = acctColumns.map(column => `<option value="${esc(column)}">${esc(column)}</option>`).join("");
+  return `<span class="acct-map">
+    ${a.column ? `<span>${esc(a.column)}</span><button class="btn" type="button" data-unmap="${id}">연결 해제</button>`
+      : `<select data-map="${id}" aria-label="노션 열 선택"><option value="">(노션 열 선택)</option>${choices}</select>`}
+    <span class="rate-chip ${rateClass(counts?.pct)}" title="${title}">${rate}</span>
+  </span>`;
 }
 
-function openAcctModal(){
+function renderAcctModal(){
+  const list = $("acctModalList");
+  const rowValues = new Map(Array.from(list.querySelectorAll("[data-pw]"), input => [input.dataset.pw, input.value]));
+  const active = document.activeElement;
+  const focused = active?.dataset.pw;
+  renderCredList();
+  $("acctModalNote").textContent = accounts.length ? `저장된 아이디 ${accounts.length}개` : "저장된 아이디가 없습니다";
+  $("participateCount").textContent = `선택됨 ${selectedAccounts().length}개`;
+  list.innerHTML = accounts.map(a => {
+    const id = esc(a.account);
+    return `<div class="acct-row">
+      <span class="who">${a.label ? `<b>${esc(a.label)}</b> · ` : ""}${id}</span>
+      <input type="password" data-pw="${id}" autocomplete="new-password" aria-label="${id} 비밀번호"
+             placeholder="${a.saved ? "•••••• 저장됨" : "비밀번호"}">
+      <label class="check"><input type="checkbox" data-save="${id}" ${a.saved ? "checked" : ""}>저장</label>
+      <label class="check" ${a.saved ? "" : 'title="비밀번호를 먼저 저장해 주세요."'}>
+        <input type="checkbox" data-pick="${id}" ${a.selected ? "checked" : ""} ${a.saved ? "" : "disabled"}>참여
+      </label>
+      ${acctMapping(a)}
+      <span class="acct-actions">
+        <button type="button" class="btn" data-edit="${id}">수정</button>
+        <button type="button" class="btn danger" data-del="${id}">삭제</button>
+      </span>
+    </div>`;
+  }).join("");
+  list.querySelectorAll("[data-pw]").forEach(input => {
+    input.value = rowValues.get(input.dataset.pw) || "";
+    if(input.dataset.pw === focused) input.focus();
+  });
+}
+
+function selectedAccounts(){
+  return accounts.filter(a => a.saved && a.selected);
+}
+
+async function loadAcctStats(refresh){
+  const revision = acctRevision;
+  $("btnAcctStats").disabled = true;
+  $("acctStatsNote").textContent = "참여율 조회 중…";
+  try{
+    const r = await api("/api/notion-stats", {refresh});
+    const stats = r.stats || r;
+    acctColumns = r.account_columns || [];
+    acctStats = new Map((stats.columns || []).map(column => [column.name, column]));
+    if(revision === acctRevision){
+      const rows = new Map((r.accounts || []).map(row => [row.account, row]));
+      accounts.forEach(a => {
+        const row = rows.get(a.account);
+        if(row) Object.assign(a, {column: row.column, column_source: row.column_source});
+      });
+    }
+    const time = (stats.as_of || "").slice(11, 16);
+    $("acctStatsNote").textContent = stats.ok
+      ? `대상 ${stats.target}행${time ? " · " + time + " 기준" : ""}`
+      : stats.error || "참여율을 조회하지 못했습니다.";
+    renderAcctModal();
+  }catch(e){
+    $("acctStatsNote").textContent = "참여율을 조회하지 못했습니다.";
+  }finally{
+    $("btnAcctStats").disabled = false;
+  }
+}
+
+async function openAcctModal(){
   if(modalOpen) closeLoginModal();
   $("acctModal").style.display = "flex";
   resetAcctForm();
   setAcctTab("list");
   banner($("acctBanner"), "", "");
-  loadAccounts(true).then(() => {
-    renderAcctModal();
-    renderCredList();
-    try{ $("acctValue").focus(); }catch(e){}
-  });
-  refreshStatus().then(renderCredList);   /* 저장된 암호 목록은 최신 상태로 */
+  await loadAccounts(true);
+  renderAcctModal();
+  refreshStatus().then(renderCredList);
+  loadAcctStats(false);
+  $("acctValue").focus();
 }
 
 function closeAcctModal(){
+  $("acctModalList").querySelectorAll("[data-pw]").forEach(input => { input.value = ""; });
   $("acctModal").style.display = "none";
+}
+
+async function changeAcctOption(path, payload, apply){
+  if(acctWrite){ renderAcctModal(); return; }
+  acctWrite = true;
+  try{
+    const r = await api(path, payload);
+    if(!r.ok) throw new Error(r.error || "변경 내용을 저장하지 못했습니다.");
+    acctRevision++;
+    await apply(r);
+  }catch(e){
+    banner($("acctBanner"), e.message || "조종판과의 연결을 확인해 주세요.", "err");
+    renderAcctModal();
+  }finally{
+    acctWrite = false;
+  }
+}
+
+function setAcctPassword(id, input, checked){
+  const account = accounts.find(a => a.account === id);
+  if(!account) return;
+  if(checked && !input.value){
+    banner($("acctBanner"), "저장할 비밀번호를 입력해 주세요.", "err");
+    renderAcctModal();
+    return;
+  }
+  if(!checked && !confirm(`'${id}'의 저장된 비밀번호를 삭제할까요?`)){
+    renderAcctModal();
+    return;
+  }
+  const payload = checked ? {login_id: id, password: input.value} : {login_id: id};
+  changeAcctOption(checked ? "/api/credentials-save" : "/api/credentials-delete", payload, async () => {
+    $("acctModalList").querySelectorAll("[data-pw]").forEach(current => {
+      if(current.dataset.pw === id && (!checked || current.value === payload.password)) current.value = "";
+    });
+    await loadAccounts(true);
+    renderAcctModal();
+    banner($("acctBanner"), checked ? "이 PC에 비밀번호를 암호화해 저장했습니다." : "저장된 비밀번호를 삭제했습니다.", "info");
+    refreshStatus().then(renderCredList);
+  });
+}
+
+function setParticipation(payload){
+  changeAcctOption("/api/participate-select", payload, r => {
+    const targets = new Set(r.targets);
+    accounts.forEach(a => { a.selected = targets.has(a.account); });
+    renderAcctModal();
+  });
+}
+
+function setAcctMapping(id, column, element){
+  changeAcctOption("/api/account-column", {account: id, column}, r => {
+    const a = accounts.find(row => row.account === id);
+    if(!a) return;
+    a.column = r.column || null;
+    a.column_source = r.column ? "manual" : null;
+    const mapping = element.closest(".acct-map");
+    if(mapping?.isConnected) mapping.outerHTML = acctMapping(a);
+    else renderAcctModal();
+    banner($("acctBanner"), r.warning || (r.column ? "노션 열을 연결했습니다." : "노션 열 연결을 해제했습니다."), "info");
+  });
 }
 
 /* 목록 / 메모장 편집 탭 */
@@ -2633,8 +2997,10 @@ function credIds(){
 }
 
 function renderCredList(){
-  const ids = credIds();
-  $("credListNote").textContent = ids.length ? `· ${ids.length}개 — [🔑 로그인]과 [▶ 자동로그인 모두 참여]가 이 계정들을 씁니다.` : "";
+  const listed = new Set(accounts.map(a => a.account.toLowerCase()));
+  const ids = credIds().filter(id => !listed.has(id.toLowerCase()));
+  $("credListHeading").hidden = !ids.length;
+  $("credListNote").textContent = ids.length ? `· ${ids.length}개` : "";
   $("credList").innerHTML = ids.map(id =>
     '<div class="cred-row"><span class="who">' + esc(id) + '</span>'
     + '<button type="button" class="btn danger" data-cred="' + esc(id) + '">암호 삭제</button></div>').join("");
@@ -2764,13 +3130,13 @@ async function openAutoModal(preferredId){
   const want = preferredId || $("loginId").value || cur;
   $("autoLoginId").innerHTML = rows.length
     ? rows.map(r => `<option value="${esc(r.id)}">${esc(r.label)}</option>`).join("")
-    : `<option value="">(accounts.txt 에 아이디 없음 — [🗂 아이디 관리])</option>`;
+    : `<option value="">(accounts.txt 에 아이디 없음 — [🗂 아이디 · 비밀번호 관리])</option>`;
   $("autoLoginId").value = rows.some(r => r.id === want) ? want : (rows[0] ? rows[0].id : "");
   $("autoPassword").value = "";
   $("autoSave").checked = false;      /* 기본: 저장 안 함(사용자가 고를 때만) */
   banner($("autoBanner"), "");
   updateAutoNote();
-  if(!rows.length) banner($("autoBanner"), "accounts.txt 에 아이디가 없습니다 — [🗂 아이디 관리]에서 먼저 추가해 주세요.", "err");
+  if(!rows.length) banner($("autoBanner"), "accounts.txt 에 아이디가 없습니다 — [🗂 아이디 · 비밀번호 관리]에서 먼저 추가해 주세요.", "err");
   $("autoModal").style.display = "flex";
   autoModalOpen = true;
   try{ (credMatches($("autoLoginId").value) ? $("btnAutoRun") : $("autoPassword")).focus(); }catch(e){}
@@ -3091,6 +3457,7 @@ async function refreshStatus(){
   if(dbs.length){ const cur = dbs.find(d => d.current); if(cur) dsel.value = cur.id; }
   /* 일괄 참여 결과 카드 + 실행 중에는 로그인·일괄 시작 버튼을 잠근다(중복 클릭 방지) */
   const batch = st.batch || {};
+  if(!gapLoaded && st.settings) setGapFields(st.settings, false);
   renderBatch(batch);
   const busyNow = !!(st.job && st.job.running) || !!batch.running || !!autoJob.running;
   $("btnLogin").disabled = busyNow;
@@ -3324,7 +3691,19 @@ function pairText(value){
   return Array.isArray(value) ? (value[0] ?? "–") : "–";
 }
 
+let batchView = null;
+
+function updateBatchCountdown(){
+  if(!batchView) return;
+  const b = batchView;
+  const remaining = Math.max(0, Math.ceil((b.wait?.until || 0) - Date.now() / 1000));
+  $("batchNote").textContent = b.running && remaining
+    ? `· 다음 계정까지 약 ${gapLabel(remaining)} 대기 중…`
+    : b.running ? "· 실행 중…" : (b.stopped ? "· 사용자 중단" : "· 끝남");
+}
+
 function renderBatch(b){
+  batchView = b;
   const card = $("batchCard");
   const running = !!(b && b.running);
   const results = (b && b.results) || [];
@@ -3336,10 +3715,10 @@ function renderBatch(b){
     acc.ok += Number(r.ok || 0); acc.skip += Number(r.skip || 0); acc.fail += Number(r.fail || 0);
     return acc;
   }, { ok: 0, skip: 0, fail: 0 });
-  $("batchNote").textContent = running ? "· 실행 중…" : (b.stopped ? "· 사용자 중단" : "· 끝남");
+  updateBatchCountdown();
   $("batchSummary").textContent = (running
-      ? `대상 ${accounts.length}개 중 ${results.length}개 처리 중 · `
-      : `대상 ${accounts.length}개 · 로그인 성공 ${loggedIn}개 · `)
+      ? `대상 ${accounts.length}개(선택한 계정만) · ${results.length}개 처리됨 · `
+      : `대상 ${accounts.length}개(선택한 계정만) · 로그인 성공 ${loggedIn}개 · `)
     + `응모 성공 ${totals.ok} / 스킵 ${totals.skip} / 실패 ${totals.fail}`
     + (b.error ? ` · ${b.error}` : "")
     + (b.started_at ? ` · ${b.started_at}${b.finished_at ? "~" + b.finished_at : ""}` : "");
@@ -3354,34 +3733,112 @@ function renderBatch(b){
     + '<td class="muted">' + esc(r.error || (r.stopped ? "중단됨" : "")) + '</td></tr>').join("");
 }
 
-/* [▶ 자동로그인 모두 참여] — 저장된 암호 계정을 로그인 → 참여 → 로그아웃 순서로 */
-async function startBatch(){
-  const targets = credIds().filter(id => accounts.some(a => a.account.toLowerCase() === id.toLowerCase()));
+let gapLoaded = false, gapWrites = Promise.resolve(), batchPlan = null;
+
+function gapInput(modal){
+  const value = $(modal ? "modalGap" : "batchGap");
+  const unit = $(modal ? "modalGapUnit" : "batchGapUnit").value;
+  value.max = unit === "min" ? "60" : "3600";
+  value.step = unit === "min" ? "0.5" : "0.1";
+  const factor = unit === "min" ? 60 : 1;
+  const seconds = value.value === "" || !Number.isFinite(value.valueAsNumber)
+    ? 60 : Math.round(Math.min(3600, Math.max(0, value.valueAsNumber * factor)) * 10) / 10;
+  return {batch_gap_value: seconds / factor, batch_gap_unit: unit, batch_gap_sec: seconds};
+}
+
+function gapLabel(seconds){
+  const min = Math.floor(seconds / 60), sec = Number((seconds % 60).toFixed(1));
+  return [min ? `${min}분` : "", sec || !min ? `${sec}초` : ""].filter(Boolean).join(" ");
+}
+
+function refreshGapHint(){
+  $("batchGapHint").textContent = `= ${gapInput(false).batch_gap_sec}초 · 아이디 하나가 끝나고(로그아웃) 다음 아이디로 로그인하기 전에 쉽니다.`;
+  if(batchPlan) $("batchEstimate").textContent =
+    `예상 총 대기 시간 ${gapLabel(gapInput(true).batch_gap_sec * (batchPlan.count - 1))}`;
+}
+
+function setGapFields(settings, modal){
+  $(modal ? "modalGap" : "batchGap").value = settings.batch_gap_value;
+  $(modal ? "modalGapUnit" : "batchGapUnit").value = settings.batch_gap_unit;
+  if(!modal) gapLoaded = true;
+  refreshGapHint();
+}
+
+function persistGap(gap){
+  gapLoaded = true;
+  const request = gapWrites.then(async () => {
+    const result = await api("/api/settings-save", gap);
+    if(result.ok === false) throw new Error(result.error);
+    return result;
+  });
+  gapWrites = request.catch(() => {});
+  return request;
+}
+
+async function openBatch(){
+  await loadAccounts(true);
+  await gapWrites;
+  if(!gapLoaded){
+    try{
+      const settings = await api("/api/settings");
+      if(!gapLoaded) setGapFields(settings, false);
+    }catch(e){
+      banner($("runBanner"), "대기 설정을 불러오지 못했습니다.", "err");
+      return;
+    }
+  }
+  const targets = selectedAccounts();
   if(!targets.length){
-    banner($("runBanner"), "이 PC에 암호가 저장된 계정이 없습니다 — [🔑 로그인]에서 비밀번호를 한 번 입력하고 '이 PC에만 암호화 저장'을 체크해 주세요.", "err");
+    banner($("runBanner"), "선택된 계정이 없습니다. [🗂 아이디 · 비밀번호 관리]에서 암호를 저장하고 참여 대상을 선택해 주세요.", "err");
     return;
   }
-  const steps = { apply: $("stepApply").checked, wish: $("stepWish").checked, win: $("stepWin").checked };
-  const label = targets.length <= 3 ? targets.join(", ") : targets.slice(0, 3).join(", ") + " 외 " + (targets.length - 3) + "개";
-  if(!confirm(`저장된 암호가 있는 계정 ${targets.length}개(${label})를 차례로\n로그인 → 참여 → 로그아웃합니다.\n\n계정마다 크롬 창이 열립니다. [중단]을 누르면 그 계정의 응모만 마치고 멈춥니다.`)) return;
-  const btn = $("btnBatch");
+  const steps = {apply: $("stepApply").checked, wish: $("stepWish").checked, win: $("stepWin").checked};
+  const labels = [["apply", "응모"], ["wish", "위시 정리"], ["win", "당첨 확인"]].filter(([step]) => steps[step]);
+  if(!labels.length){ banner($("runBanner"), "실행할 단계를 하나 이상 선택해 주세요.", "err"); return; }
+  const names = targets.slice(0, 3).map(a => a.label || a.account).join(", ");
+  const extra = targets.length > 3 ? ` 외 ${targets.length - 3}개` : "";
+  batchPlan = {count: targets.length, steps};
+  $("batchTargetsNote").textContent = `대상 ${targets.length}개(선택한 계정만) · ${names}${extra}`;
+  $("batchStepsNote").textContent = ["로그인", ...labels.map(([, label]) => label), "로그아웃", "다음 계정까지 대기"].join(" → ");
+  setGapFields(gapInput(false), true);
+  banner($("batchStartBanner"), "", "");
+  $("batchModal").style.display = "flex";
+  $("modalGap").focus();
+}
+
+function closeBatch(){
+  $("batchModal").style.display = "none";
+  batchPlan = null;
+}
+
+async function startBatch(){
+  if(!batchPlan) return;
+  const btn = $("btnBatchStart");
+  const steps = batchPlan.steps;
   btn.disabled = true;
-  let started = false;
+  $("btnBatchCancel").disabled = true;
   try{
+    setGapFields(await persistGap(gapInput(true)), false);
     const r = await api("/api/batch-start", {
       steps, mode, limit: limitVal(), sort: $("sort").value,
       include_unknown: $("unknown").checked, notion_all: $("notionAll").checked,
       skip_wishlist: !$("wish").checked,
-      delay_min: Number($("delayMin").value || 5), delay_max: Number($("delayMax").value || 7)
+      delay_min: Number($("delayMin").value || 5), delay_max: Number($("delayMax").value || 7),
+      gap_sec: gapInput(true).batch_gap_sec
     });
-    if(!r.ok){ banner($("runBanner"), r.error || "일괄 참여를 시작하지 못했습니다.", "err"); return; }
-    started = true;
-    banner($("runBanner"), `저장된 암호 계정 ${r.count}개로 일괄 참여를 시작했습니다. 진행은 아래 로그·결과표에 나옵니다.`, "info");
+    if(!r.ok) throw new Error(r.error || "일괄 참여를 시작하지 못했습니다.");
+    closeBatch();
+    $("btnBatch").disabled = true;
+    $("btnStop").disabled = false;
+    banner($("runBanner"), `대상 ${r.count}개(선택한 계정만)로 일괄 참여를 시작했습니다.`, "info");
     logSince = 0; $("log").textContent = "";
     refreshLog();
     await refreshStatus();
-  } finally {
-    if(!started) btn.disabled = false;   /* 시작됐으면 상태가 '실행 중'을 보고 풀어 줄 때까지 잠근다 */
+  }catch(e){
+    banner($("batchStartBanner"), e.message || "일괄 참여를 시작하지 못했습니다.", "err");
+  }finally{
+    btn.disabled = false;
+    $("btnBatchCancel").disabled = false;
   }
 }
 
@@ -3538,7 +3995,20 @@ $("btnStatsClose").onclick = () => { $("statsModal").style.display = "none"; };
 $("statsModal").addEventListener("click", (e) => {
   if(e.target === $("statsModal")) $("statsModal").style.display = "none";   /* 어두운 바깥을 누르면 닫기 */
 });
-$("btnBatch").onclick = startBatch;
+$("btnBatch").onclick = openBatch;
+$("btnBatchStart").onclick = startBatch;
+$("btnBatchCancel").onclick = closeBatch;
+["batchGap", "batchGapUnit", "modalGap", "modalGapUnit"].forEach(id => {
+  $(id).addEventListener("input", refreshGapHint);
+});
+["batchGap", "batchGapUnit"].forEach(id => {
+  $(id).addEventListener("change", async () => {
+    const gap = gapInput(false);
+    setGapFields(gap, false);
+    try{ await persistGap(gap); }
+    catch(e){ banner($("runBanner"), e.message || "대기 설정을 저장하지 못했습니다.", "err"); }
+  });
+});
 $("btnLoginWindow").onclick = openLoginWindow;
 $("btnAutoClose").onclick = closeAutoModal;
 $("btnAutoRun").onclick = runAutoLogin;
@@ -3665,6 +4135,24 @@ $("btnAcctCancelEdit").onclick = () => { resetAcctForm(); banner($("acctBanner")
 $("btnAcctSave").onclick = saveAcct;
 $("acctValue").addEventListener("keydown", (e) => { if(e.key === "Enter"){ e.preventDefault(); saveAcct(); } });
 $("acctLabel").addEventListener("keydown", (e) => { if(e.key === "Enter"){ e.preventDefault(); saveAcct(); } });
+$("btnAcctStats").onclick = () => loadAcctStats(true);
+$("participateAll").onclick = () => setParticipation({all: true, selected: true});
+$("participateNone").onclick = () => setParticipation({all: true, selected: false});
+$("acctModalList").addEventListener("change", e => {
+  const input = e.target;
+  if(input.dataset.save) setAcctPassword(input.dataset.save, input.closest(".acct-row").querySelector("[data-pw]"), input.checked);
+  if(input.dataset.pick) setParticipation({account: input.dataset.pick, selected: input.checked});
+  if(input.dataset.map && input.value) setAcctMapping(input.dataset.map, input.value, input);
+});
+$("acctModalList").addEventListener("keydown", e => {
+  if(e.key !== "Enter" || !e.target.dataset.pw) return;
+  e.preventDefault();
+  if(e.target.closest(".acct-row").querySelector("[data-save]").checked)
+    setAcctPassword(e.target.dataset.pw, e.target, true);
+});
+$("acctModalList").addEventListener("click", e => {
+  if(e.target.dataset.unmap) setAcctMapping(e.target.dataset.unmap, "", e.target);
+});
 $("acctModalList").addEventListener("click", (e) => {
   const b = (e.target && e.target.closest) ? e.target.closest("button") : null;
   if(!b) return;
@@ -3676,6 +4164,7 @@ $("acctModal").addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (ev) => {
   if(ev.key === "Escape" && $("acctModal").style.display === "flex"){ try{ ev.preventDefault(); }catch(e){} closeAcctModal(); }
+  else if(ev.key === "Escape" && $("batchModal").style.display === "flex"){ try{ ev.preventDefault(); }catch(e){} closeBatch(); }
 });
 $("btnWishPreview").onclick = startWishPreview;
 $("btnWishConfirm").onclick = startWishCleanup;
@@ -3705,6 +4194,7 @@ $("btnReloadWinners").onclick = refreshWinners;
 $("winAccount").onchange = renderWinners;
 refreshWinners();
 setInterval(refreshStatus, 5000);
+setInterval(updateBatchCountdown, 1000);
 setInterval(refreshLog, 1200);
 setInterval(refreshWish, 1200);
 setInterval(refreshWinners, 30000);
