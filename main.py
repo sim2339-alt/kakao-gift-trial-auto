@@ -39,6 +39,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -50,7 +51,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.2"
+APP_VERSION = "3.3"
 # 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
 # ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
 BUILD_COMMIT_ENV = "KGT_COMMIT"
@@ -401,7 +402,7 @@ def collect_applied_ids() -> set | None:
         status, data, err = fetch_json(f"{HISTORY_API}?page={page}&size=50", use_session=True)
         if status == 401:
             print("[안내] 신청 이력 조회는 로그인이 필요합니다(저장된 세션 없음/만료).")
-            print("       웹 조종판의 [카카오 로그인 창 열기] 버튼(또는 scripts\run_login.bat)으로 한 번 로그인하면 다음부터 신청 이력까지 자동으로 걸러집니다.")
+            print("       웹 조종판의 [🔑 로그인](또는 scripts\run_login.bat)으로 한 번 로그인하면 다음부터 신청 이력까지 자동으로 걸러집니다.")
             return None
         if status != 200 or not isinstance(data, dict):
             print(f"[경고] 신청 이력 조회 실패 (status={status}, {err})")
@@ -560,7 +561,7 @@ def logout(profile_dir: str | None = None, state_file: str | None = None,
     if ok:
         say(f"[완료] 로그아웃했습니다. 지운 항목: {', '.join(removed) if removed else '없음(이미 로그아웃 상태)'}"
             f" / 저장돼 있던 쿠키 {cookies}개")
-        say("       이제 웹 조종판의 [카카오 로그인 창 열기]로 다른 계정에 로그인할 수 있습니다.")
+        say("       이제 웹 조종판의 [🔑 로그인]으로 다른 계정에 로그인할 수 있습니다.")
     else:
         say(f"[경고] {detail}")
     return {"ok": ok, "removed": removed, "failed": failed, "cookies": cookies, "detail": detail}
@@ -2307,79 +2308,113 @@ def credentials_path(path=None) -> Path:
     return Path(path) if path is not None else Path(CREDENTIALS_FILE)
 
 
-def save_credentials(login_id: str, password: str, path=None) -> dict:
-    """아이디·비밀번호를 이 PC에만 저장한다 → {"ok", "path"|"error"}.
+_CREDENTIALS_LOCK = threading.Lock()
 
-    DPAPI 로 암호화한 바이트만 기록한다. 암호화를 쓸 수 없으면 **저장하지 않는다**
-    (저장 실패를 평문으로 대신하지 않는다). 비밀번호는 로그·반환값에 남기지 않는다.
-    """
+
+def _read_credentials(target: Path) -> list[dict]:
+    if not dpapi_available():
+        return []
+    try:
+        raw = target.read_bytes()
+        if not raw.startswith(CREDENTIALS_MAGIC):
+            return []
+        data = json.loads(dpapi_unprotect(raw[len(CREDENTIALS_MAGIC):]).decode("utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    entries = data.get("entries") if data.get("version") == 2 else [data]
+    if not isinstance(entries, list):
+        return []
+    saved = {}
+    for entry in entries:
+        if isinstance(entry, dict):
+            login_id = str(entry.get("login_id") or "").strip()
+            password = str(entry.get("password") or "")
+            if login_id and password:
+                saved[login_id.casefold()] = {"login_id": login_id, "password": password}
+    return list(saved.values())
+
+
+def _write_credentials(target: Path, entries: list[dict]) -> None:
+    payload = json.dumps({"version": 2, "entries": entries}, ensure_ascii=False).encode("utf-8")
+    blob = dpapi_protect(payload)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+            temp_path = Path(f.name)
+            f.write(CREDENTIALS_MAGIC + blob)
+        temp_path.replace(target)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def save_credentials(login_id: str, password: str, path=None) -> dict:
+    """계정의 암호를 DPAPI로 암호화해 저장한다."""
     login_id = str(login_id or "").strip()
     if not login_id or not password:
         return {"ok": False, "error": "아이디와 비밀번호가 있어야 저장할 수 있습니다."}
     if not dpapi_available():
         return {"ok": False, "error": "이 PC(Windows)에서만 암호를 저장할 수 있습니다 — 저장하지 않고 매번 입력받습니다."}
-    payload = json.dumps({"login_id": login_id, "password": password}, ensure_ascii=False).encode("utf-8")
-    try:
-        blob = dpapi_protect(payload)
-        target = credentials_path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(CREDENTIALS_MAGIC + blob)
-    except Exception as exc:
-        return {"ok": False, "error": f"암호를 저장하지 못했습니다({type(exc).__name__}) — 다음 실행에서 다시 입력해 주세요."}
-    return {"ok": True, "path": str(target)}
+    target = credentials_path(path)
+    with _CREDENTIALS_LOCK:
+        entries = {entry["login_id"].casefold(): entry for entry in _read_credentials(target)}
+        entries[login_id.casefold()] = {"login_id": login_id, "password": password}
+        try:
+            _write_credentials(target, list(entries.values()))
+        except Exception as exc:
+            return {"ok": False, "error": f"암호를 저장하지 못했습니다({type(exc).__name__}) — 다음 실행에서 다시 입력해 주세요."}
+    return {"ok": True, "path": str(target), "count": len(entries)}
 
 
 def load_credentials(login_id: str | None = None, password: bool = True, path=None) -> dict | None:
-    """저장된 자격을 읽는다 → {"login_id", "password"?} 또는 None.
-
-    login_id 를 주면 그 아이디의 저장값만 돌려준다(다른 계정 자동 로그인 방지).
-    password=False 면 아이디만 읽는다(화면에 '저장됨'을 표시할 때).
-    """
-    target = credentials_path(path)
-    try:
-        raw = target.read_bytes()
-    except OSError:
-        return None
-    if not raw.startswith(CREDENTIALS_MAGIC):
-        return None
-    if not dpapi_available():
-        return None
-    try:
-        data = json.loads(dpapi_unprotect(raw[len(CREDENTIALS_MAGIC):]).decode("utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    saved_id = str(data.get("login_id") or "").strip()
-    saved_pw = str(data.get("password") or "")
-    if not saved_id or not saved_pw:
-        return None
-    if login_id and saved_id.lower() != str(login_id).strip().lower():
-        return None
-    return {"login_id": saved_id, "password": saved_pw} if password else {"login_id": saved_id}
+    """지정한 계정, 또는 유일하게 저장된 계정의 자격을 읽는다."""
+    entries = _read_credentials(credentials_path(path))
+    if login_id is None:
+        saved = entries[0] if len(entries) == 1 else None
+    else:
+        key = str(login_id).strip().casefold()
+        saved = next((entry for entry in entries if entry["login_id"].casefold() == key), None)
+    if saved and not password:
+        return {"login_id": saved["login_id"]}
+    return saved
 
 
 def credentials_state(path=None) -> dict:
-    """화면 표시용 상태 — 저장 여부와 아이디(가림)만. 비밀번호는 절대 돌려주지 않는다."""
-    path = credentials_path(path)
-    saved = load_credentials(password=False, path=path)
-    if not saved:
-        return {"saved": False, "login_id": None, "masked": None, "file": path.name}
-    login_id = saved["login_id"]
-    return {"saved": True, "login_id": login_id, "masked": _mask_login_id(login_id),
-            "file": path.name, "dpapi": dpapi_available()}
-
-
-def delete_credentials(path=None) -> dict:
-    """저장된 암호 파일을 지운다(로그인 세션은 그대로 둔다)."""
+    """화면 표시용 저장 상태와 계정 목록을 반환한다."""
     target = credentials_path(path)
-    if not target.exists():
-        return {"ok": True, "removed": False, "detail": "저장된 암호가 없습니다."}
-    try:
-        target.unlink()
-    except OSError as exc:
-        return {"ok": False, "removed": False, "error": f"저장된 암호를 지우지 못했습니다({type(exc).__name__})."}
-    return {"ok": True, "removed": True, "detail": "이 PC에 저장된 암호를 지웠습니다."}
+    ids = [entry["login_id"] for entry in _read_credentials(target)]
+    login_id = ids[0] if len(ids) == 1 else None
+    return {"saved": bool(ids), "login_id": login_id, "masked": _mask_login_id(login_id) if login_id else None,
+            "file": target.name, "dpapi": dpapi_available(), "ids": ids, "count": len(ids)}
+
+
+def delete_credentials(login_id: str | None = None, path=None) -> dict:
+    """지정한 계정의 암호 또는 암호 파일 전체를 지운다."""
+    target = credentials_path(path)
+    missing = "저장된 암호가 없습니다."
+    with _CREDENTIALS_LOCK:
+        entries = _read_credentials(target)
+        remaining = []
+        if login_id is not None:
+            key = str(login_id).strip().casefold()
+            remaining = [entry for entry in entries if entry["login_id"].casefold() != key]
+            if len(remaining) == len(entries):
+                return {"ok": True, "removed": False, "detail": missing, "count": len(entries)}
+        try:
+            if remaining:
+                _write_credentials(target, remaining)
+            else:
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    return {"ok": True, "removed": False, "detail": missing, "count": 0}
+        except Exception as exc:
+            return {"ok": False, "removed": False, "count": len(entries),
+                    "error": f"저장된 암호를 지우지 못했습니다({type(exc).__name__})."}
+    return {"ok": True, "removed": True, "detail": "이 PC에 저장된 암호를 지웠습니다.", "count": len(remaining)}
 
 
 def _mask_login_id(login_id: str) -> str:
@@ -2660,7 +2695,7 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
             else:
                 print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않습니다"
                       f"(HTTP {status if status is not None else '없음'}{(' ' + err) if err else ''}).")
-                print("           웹 조종판의 [카카오 로그인 창 열기](또는 scripts\run_login.bat)로 다시 로그인해 주세요.")
+                print("           웹 조종판의 [🔑 로그인](또는 scripts\run_login.bat)으로 다시 로그인해 주세요.")
                 return 1
             print("       이제 run.bat 을 실행하면 웹 조종판에서 미리보기·신청을 할 수 있습니다.")
             return 0
@@ -2758,7 +2793,7 @@ def run_login(mode: str = "desktop", login_id: str = "") -> int:
         print("  - gift 세션은 로그인 후 gift.kakao.com/a/v1/web/login 를 거쳐야 만들어집니다.")
         print("    계정 로그인만 하고 그 화면에 머물렀다면 세션이 만들어지지 않습니다.")
         print("    위 주소가 accounts.kakao.com 이면 로그인이 끝나지 않은 상태입니다.")
-        print("    웹 조종판의 [카카오 로그인 창 열기](또는 scripts\run_login.bat)로 로그인을 끝까지 마쳐 주세요.")
+        print("    웹 조종판의 [🔑 로그인](또는 scripts\run_login.bat)으로 로그인을 끝까지 마쳐 주세요.")
         return 1
 
 
@@ -4186,7 +4221,7 @@ def run_pipeline(candidates: list, args) -> int:
                 print(f"       (핵심: gift.kakao.com {_domain_count(summary, 'gift.kakao.com')}개 / "
                       f"kakao.com {_domain_count(summary, 'kakao.com')}개 / "
                       f"shopping-userauth-web.kakao.com {_domain_count(summary, 'shopping-userauth-web.kakao.com')}개)")
-                print(r"       먼저 웹 조종판의 [🔐 자동 로그인] 또는 [카카오 로그인 창 열기](scripts\run_login.bat)로 "
+                print(r"       먼저 웹 조종판의 [🔑 로그인](scripts\run_login.bat)으로 "
                       "로그인을 끝까지 마쳐 주세요.")
                 print("       (체험단 화면에서 뜨는 '카카오 계정으로 로그인하기'로는 gift 세션이 만들어지지 않습니다.)")
                 return 2
@@ -4207,7 +4242,7 @@ def run_pipeline(candidates: list, args) -> int:
                         if not result["ok"]:
                             rc = max(rc, 3)
                 except LoginRequired as exc:
-                    message = ("[중단] 로그인이 풀렸습니다. 웹 조종판의 [🔐 자동 로그인](또는 [카카오 로그인 창 열기])으로"
+                    message = ("[중단] 로그인이 풀렸습니다. 웹 조종판의 [🔑 로그인]으로"
                                " 다시 로그인한 뒤 재실행하세요.")
                     print(f"{message} ({exc})" if step == "wish" and str(exc) else message)
                     rc = 2
@@ -4274,7 +4309,7 @@ def _prepare_apply_candidates(args, mode: str) -> tuple[list, list, int]:
     if nstat["applied_checked"]:
         print(f"       이미 신청한 건 {nstat['applied']}건 제외")
     else:
-        print("       (신청 이력을 확인하지 못했습니다 — 웹 조종판 [카카오 로그인 창 열기]로 로그인하면 이미 신청한 건도 걸러집니다)")
+        print("       (신청 이력을 확인하지 못했습니다 — 웹 조종판 [🔑 로그인]으로 로그인하면 이미 신청한 건도 걸러집니다)")
     if nstat["dup"]:
         print(f"       같은 캠페인이 여러 행에 있어 1건으로 합침 {nstat['dup']}행")
     if args.notion_all:

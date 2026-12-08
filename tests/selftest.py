@@ -3585,7 +3585,7 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.2", main.APP_VERSION == web_ui.APP_VERSION == "3.2")
+    check("버전: main.py와 web_ui.py 모두 3.3", main.APP_VERSION == web_ui.APP_VERSION == "3.3")
 
 
 
@@ -3648,7 +3648,7 @@ def test_wish_diagnostics():
     dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
     before = {p.name for p in dumps}
 
-    check("버전 줄: v3.2 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.2 \(.+\)$", main.version_text())),
+    check("버전 줄: v3.3 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.3 \(.+\)$", main.version_text())),
           main.version_text())
 
     # 1) 연결 오류 — 사유에 시도 주소·로그인 상태·현재 URL 이 남는다
@@ -3723,7 +3723,7 @@ def test_wish_diagnostics():
     if new_dumps:
         text = new_dumps[-1].read_text(encoding="utf-8")
         check("진단 덤프: 버전·URL·제목·로그인 폼·API 시도·대체 경로 포함",
-              all(part in text for part in ("[버전] v3.2", "현재 URL:", "페이지 제목:", "로그인 폼:",
+              all(part in text for part in ("[버전] v3.3", "현재 URL:", "페이지 제목:", "로그인 폼:",
                                            "API 시도:", "대체 경로")), text[:400])
         check("진단 덤프: 스크린샷 대신 텍스트 파일(.txt)", new_dumps[-1].suffix == ".txt")
     for path in new_dumps:
@@ -3765,6 +3765,41 @@ def test_auto_login():
             check("암호 상태: 아이디는 가리고 비밀번호는 돌려주지 않음",
                   state["saved"] and "password" not in state and state["masked"] != "me@kakao.com", str(state))
             check("비밀번호 마스크: 원문 대신 ●●●●", main.mask_password("pw-1234") == "●●●●")
+
+            main.delete_credentials(path=path)
+            main.save_credentials("a", "secret-a", path=path)
+            res = main.save_credentials("b", "secret-b", path=path)
+            state = main.credentials_state(path=path)
+            check("다계정 암호: 두 계정 개별 조회 · 기본 조회 제한",
+                  res.get("count") == 2 and state["ids"] == ["a", "b"] and state["count"] == 2
+                  and state["login_id"] is None and state["masked"] is None
+                  and main.load_credentials(path=path) is None
+                  and main.load_credentials("a", path=path) == {"login_id": "a", "password": "secret-a"}
+                  and main.load_credentials("b", path=path) == {"login_id": "b", "password": "secret-b"})
+            res = main.save_credentials("A", "secret-changed", path=path)
+            check("다계정 암호: 대소문자 무시 갱신 · 다른 계정 보존",
+                  res.get("count") == 2 and main.load_credentials("a", path=path) ==
+                  {"login_id": "A", "password": "secret-changed"}
+                  and main.load_credentials("B", path=path) == {"login_id": "b", "password": "secret-b"})
+            raw = path.read_bytes()
+            check("다계정 암호: 저장 파일에 아이디·암호 평문 없음",
+                  all(value not in raw for value in (b'"A"', b'"b"', b"secret-changed", b"secret-b")))
+            res = main.delete_credentials("a", path=path)
+            check("다계정 암호: 지정 계정만 삭제",
+                  res.get("removed") is True and res.get("count") == 1
+                  and main.load_credentials("a", path=path) is None
+                  and main.load_credentials(password=False, path=path) == {"login_id": "b"})
+            res = main.delete_credentials(path=path)
+            check("다계정 암호: 전체 삭제", res.get("removed") is True and res.get("count") == 0 and not path.exists())
+            legacy = {"login_id": "id", "password": "legacy-password"}
+            path.write_bytes(main.CREDENTIALS_MAGIC + fake_protect(json.dumps(legacy).encode("utf-8")))
+            check("다계정 암호: v1 파일 읽기", main.load_credentials("ID", path=path) == legacy)
+            res = main.save_credentials("next", "next-password", path=path)
+            data = json.loads(fake_unprotect(path.read_bytes()[len(main.CREDENTIALS_MAGIC):]))
+            check("다계정 암호: v1 항목을 보존하며 v2 전환 및 암호화",
+                  res.get("count") == 2 and data.get("version") == 2 and data["entries"][0] == legacy
+                  and all(value not in path.read_bytes() for value in (b'"id"', b'"next"', b"legacy-password",
+                                                                      b"next-password")))
 
         # 3) 파일이 깨져 있으면 조용히 None(로그인 자체는 계속)
         path.write_bytes(b"KGT1broken")
