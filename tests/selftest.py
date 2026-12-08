@@ -4047,32 +4047,38 @@ def test_v33_ui():
         with (TemporaryDirectory() as tmp,
               patch.object(main, "STATE_FILE", str(Path(tmp) / "state")),
               patch.object(main, "PROFILE_DIR", str(Path(tmp) / "profile")),
+              patch.object(web_ui, "ROOT", Path(tmp)),
               patch.object(main, "load_credentials", side_effect=load),
               patch.object(main, "run_auto_login", side_effect=login),
               patch.object(web_ui, "check_login", return_value={"state": "ok"}),
               patch.object(main, "main", side_effect=apply),
               patch.object(main, "logout", side_effect=logout)):
             web_ui._run_batch(accounts, {"column": "무시할 열"})
+            log_files = sorted(p.name for p in (Path(tmp) / "logs").glob("batch_*/*.txt"))
+            first_log = next((p.read_text(encoding="utf-8") for p in (Path(tmp) / "logs").glob("batch_*/01_*.txt")), "")
         main.reset_stop()
-        return calls, web_ui.batch_status()
+        return calls, web_ui.batch_status(), log_files, first_log
 
-    calls, status = run_batch(["a", "b", "c"], {"a", "c"})
+    calls, status, log_files, first_log = run_batch(["a", "b", "c"], {"a", "c"})
     results = status["results"]
     check("일괄 신청: 저장 암호가 있는 계정만 메모장 순서대로 실행",
           calls == [("load", "a"), ("login", "a"), ("main", "a", False), ("logout", "a"),
                     ("load", "b"), ("load", "c"), ("login", "c"), ("main", "c", False), ("logout", "c")],
           str(calls))
+    check("일괄 신청: 계정별 로그 파일 분리(logs/batch_*/NN_계정.txt)",
+          log_files == ["01_a.txt", "02_b.txt", "03_c.txt"] and "[2/3] 자동 신청 실행" in first_log,
+          str(log_files))
     check("일괄 신청: 계정별 결과와 신청 합계",
           [r["login"] for r in results] == [True, False, True]
           and "저장된 암호" in results[1]["error"]
           and web_ui.STATE["summary"]["ok"] == 2 and not status["running"])
-    calls, status = run_batch(["a", "b"], {"a", "b"}, login_fail="a")
+    calls, status, _, _ = run_batch(["a", "b"], {"a", "b"}, login_fail="a")
     check("일괄 신청: 로그인 실패 후 세션을 정리하고 다음 계정 실행",
           calls == [("load", "a"), ("login", "a"), ("logout", "a"), ("load", "b"),
                     ("login", "b"), ("main", "b", False), ("logout", "b")]
           and status["results"][0]["error"] == "로그인 실패(코드 1)"
           and status["results"][1]["ok"] == 1, str(calls))
-    calls, status = run_batch(["a", "b"], {"a", "b"}, stop_on_apply=True)
+    calls, status, _, _ = run_batch(["a", "b"], {"a", "b"}, stop_on_apply=True)
     check("일괄 신청: 중단 요청 후 현재 계정 로그아웃까지 실행",
           calls == [("load", "a"), ("login", "a"), ("main", "a", False), ("logout", "a")]
           and status["stopped"] and status["results"][0]["stopped"], str(calls))

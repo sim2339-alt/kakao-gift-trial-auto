@@ -1479,12 +1479,14 @@ def _run_main(argv: list):
     add_line(f"[종료] 코드 {rc}")
 
 
-def _run_main_collect(argv: list) -> tuple[int, list[str]]:
+def _run_main_collect(argv: list, sink=None) -> tuple[int, list[str]]:
     lines = []
 
     def collect(line):
         lines.append(line)
         add_line(line)
+        if sink is not None:
+            sink(line)
 
     writer = LineWriter(collect)
     rc = -1
@@ -1567,8 +1569,14 @@ def _batch_logout() -> None:
     add_line("[로그아웃] 다음 계정을 위해 세션을 지웠습니다.")
 
 
-def _batch_account(account: str, payload: dict, result: dict) -> None:
-    writer = LineWriter(add_line)
+def _batch_account(account: str, payload: dict, result: dict, log_file=None) -> None:
+    lines: list[str] = []
+
+    def collect(line: str):
+        lines.append(line)
+        add_line(line)
+
+    writer = LineWriter(collect)
     cred = None
     try:
         cred = main.load_credentials(account)
@@ -1581,7 +1589,13 @@ def _batch_account(account: str, payload: dict, result: dict) -> None:
         finally:
             writer.flush()
         if rc != 0:
-            result.update(rc=rc, error=f"로그인 실패(코드 {rc})")
+            # 캔차·2단계 인증·비밀번호 오류 같은 사유를 로그에서 골라 결과표에 남긴다(비밀번호는 마스킹된 값만)
+            reason = ""
+            for line in reversed(lines):
+                if "[자동 로그인]" in line and ("실패" in line or "비밀번호가 없습니다" in line):
+                    reason = line.split("—", 1)[1].strip() if "—" in line else line.strip()
+                    break
+            result.update(rc=rc, error=f"로그인 실패(코드 {rc})" + (f" — {reason[:140]}" if reason else ""))
             return
         if check_login().get("state") != "ok":
             result["error"] = "로그인 세션을 확인하지 못했습니다."
@@ -1592,14 +1606,19 @@ def _batch_account(account: str, payload: dict, result: dict) -> None:
         argv = build_argv({**payload, "column": None})
         if _batch_stop_requested():
             return
-        add_line(f"[2/3] 자동 신청 실행 — python main.py {' '.join(argv)}")
-        rc, lines = _run_main_collect(argv)
+        collect(f"[2/3] 자동 신청 실행 — python main.py {' '.join(argv)}")
+        rc, _ = _run_main_collect(argv, sink=collect)
         result.update(_parse_summary(lines), rc=rc)
         if rc != 0:
             result["error"] = f"자동 신청 실패(코드 {rc})"
     except (Exception, SystemExit) as exc:
         result["error"] = f"계정 처리 중 오류({type(exc).__name__})"
     finally:
+        if log_file is not None:
+            try:
+                log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except OSError:
+                pass
         if cred:
             _batch_logout()
 
@@ -1611,8 +1630,15 @@ def _run_batch(accounts: list, payload: dict) -> None:
     totals = {"ok": 0, "skip": 0, "fail": 0}
     succeeded = 0
     error = None
+    log_dir = ROOT / "logs" / f"batch_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        log_dir = None
     try:
         add_line(f"[일괄] 저장된 암호 계정 {len(accounts)}개 — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
+        if log_dir is not None:
+            add_line(f"[일괄] 계정별 로그: {log_dir.relative_to(ROOT)}\\<번호>_<계정>.txt")
         # 자동 로그인은 기존 세션을 재사용하므로 첫 계정도 새로운 세션에서 시작한다.
         state_file = Path(main.STATE_FILE)
         profile_dir = Path(main.PROFILE_DIR)
@@ -1620,14 +1646,18 @@ def _run_batch(accounts: list, payload: dict) -> None:
         profile_dir = profile_dir if profile_dir.is_absolute() else ROOT / profile_dir
         if not _batch_stop_requested() and (state_file.exists() or profile_dir.exists()):
             _batch_logout()
-        for account in accounts:
+        for index, account in enumerate(accounts, 1):
             if _batch_stop_requested():
                 break
             result = {"account": account, "login": False, "rc": None, "ok": 0, "skip": 0, "fail": 0,
                       "wish": None, "win": None, "error": None, "started": now_text()}
             add_line(f"[1/3] 계정 {account} — 로그인 중…")
+            log_file = None
+            if log_dir is not None:
+                safe = re.sub(r"[^0-9A-Za-z가-힣@._-]", "_", account)[:60] or "account"
+                log_file = log_dir / f"{index:02d}_{safe}.txt"
             try:
-                _batch_account(account, payload, result)
+                _batch_account(account, payload, result, log_file=log_file)
             except Exception as exc:
                 error = f"세션 정리 중 오류({type(exc).__name__}) — 카카오 세션을 확인해 주세요."
                 result["error"] = " · ".join(filter(None, (result["error"], error)))
