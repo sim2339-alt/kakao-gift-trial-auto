@@ -3336,6 +3336,7 @@ async function startBatch(){
   if(!confirm(`저장된 암호가 있는 계정 ${targets.length}개(${label})를 차례로\n로그인 → 참여 → 로그아웃합니다.\n\n계정마다 크롬 창이 열립니다. [중단]을 누르면 그 계정의 응모만 마치고 멈춥니다.`)) return;
   const btn = $("btnBatch");
   btn.disabled = true;
+  let started = false;
   try{
     const r = await api("/api/batch-start", {
       steps, mode, limit: limitVal(), sort: $("sort").value,
@@ -3344,12 +3345,13 @@ async function startBatch(){
       delay_min: Number($("delayMin").value || 5), delay_max: Number($("delayMax").value || 7)
     });
     if(!r.ok){ banner($("runBanner"), r.error || "일괄 참여를 시작하지 못했습니다.", "err"); return; }
+    started = true;
     banner($("runBanner"), `저장된 암호 계정 ${r.count}개로 일괄 참여를 시작했습니다. 진행은 아래 로그·결과표에 나옵니다.`, "info");
     logSince = 0; $("log").textContent = "";
     refreshLog();
     await refreshStatus();
   } finally {
-    btn.disabled = false;
+    if(!started) btn.disabled = false;   /* 시작됐으면 상태가 '실행 중'을 보고 풀어 줄 때까지 잠근다 */
   }
 }
 
