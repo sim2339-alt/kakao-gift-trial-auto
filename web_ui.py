@@ -1614,7 +1614,11 @@ def _run_batch(accounts: list, payload: dict) -> None:
     try:
         add_line(f"[일괄] 저장된 암호 계정 {len(accounts)}개 — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
         # 자동 로그인은 기존 세션을 재사용하므로 첫 계정도 새로운 세션에서 시작한다.
-        if not _batch_stop_requested() and (Path(main.STATE_FILE).exists() or Path(main.PROFILE_DIR).exists()):
+        state_file = Path(main.STATE_FILE)
+        profile_dir = Path(main.PROFILE_DIR)
+        state_file = state_file if state_file.is_absolute() else ROOT / state_file
+        profile_dir = profile_dir if profile_dir.is_absolute() else ROOT / profile_dir
+        if not _batch_stop_requested() and (state_file.exists() or profile_dir.exists()):
             _batch_logout()
         for account in accounts:
             if _batch_stop_requested():
@@ -2072,7 +2076,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .modal-back{position:fixed;inset:0;background:rgba(16,24,40,.45);display:none;z-index:50;padding:18px;
         align-items:center;justify-content:center}
   .modal{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);
-        width:100%;max-width:520px;max-height:86vh;padding:18px;display:flex;flex-direction:column}
+        width:100%;max-width:520px;max-height:86vh;padding:18px;display:flex;flex-direction:column;overflow:auto}
   .modal h3{margin:0;font-size:16px;letter-spacing:-.1px}
   .modal h3:focus{outline:none}
   .modal .hint{margin:7px 0 0}
@@ -2736,6 +2740,7 @@ async function openAutoModal(preferredId){
   $("autoSave").checked = false;      /* 기본: 저장 안 함(사용자가 고를 때만) */
   banner($("autoBanner"), "");
   updateAutoNote();
+  if(!rows.length) banner($("autoBanner"), "accounts.txt 에 아이디가 없습니다 — [🗂 아이디 관리]에서 먼저 추가해 주세요.", "err");
   $("autoModal").style.display = "flex";
   autoModalOpen = true;
   try{ (credMatches($("autoLoginId").value) ? $("btnAutoRun") : $("autoPassword")).focus(); }catch(e){}
@@ -3326,7 +3331,6 @@ async function startBatch(){
     banner($("runBanner"), "이 PC에 암호가 저장된 계정이 없습니다 — [🔑 로그인]에서 비밀번호를 한 번 입력하고 '이 PC에만 암호화 저장'을 체크해 주세요.", "err");
     return;
   }
-  if(openLoginModal()) closeLoginModal();
   const steps = { apply: $("stepApply").checked, wish: $("stepWish").checked, win: $("stepWin").checked };
   const label = targets.length <= 3 ? targets.join(", ") : targets.slice(0, 3).join(", ") + " 외 " + (targets.length - 3) + "개";
   if(!confirm(`저장된 암호가 있는 계정 ${targets.length}개(${label})를 차례로\n로그인 → 참여 → 로그아웃합니다.\n\n계정마다 크롬 창이 열립니다. [중단]을 누르면 그 계정의 응모만 마치고 멈춥니다.`)) return;
