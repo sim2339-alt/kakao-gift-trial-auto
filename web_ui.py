@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -51,6 +52,11 @@ def now_text() -> str:
 # ---------------------------------------------------------------------------
 # 0. 상태 (실행 로그·작업 상태) — 한 프로세스 안에서만 산다
 # ---------------------------------------------------------------------------
+def _batch_state() -> dict:
+    return {"running": False, "stop": False, "results": [], "started_at": None,
+            "finished_at": None, "stopped": False, "error": None, "accounts": [], "summary": None}
+
+
 STATE = {
     "lock": threading.Lock(),
     "job": None,             # {"kind": "apply", "thread": Thread, "argv": [...]}
@@ -65,6 +71,7 @@ STATE = {
     "columns": None,         # 노션 참가자 열 목록(한 번 읽어 캐시)
     "columns_error": None,   # 열 목록을 못 읽은 사유(화면에 그대로 보여 준다)
     "auto_column": None,     # 마지막 닉네임 자동 매칭 결과(적용·생략 사유까지)
+    "batch": _batch_state(),
     "auto": None,            # 진행 중인 자동 로그인 작업 {"thread", "started_at", "login_id"}
 }
 
@@ -78,7 +85,7 @@ def reset_state():
         STATE.update({"job": None, "console": [], "phase": "idle", "started_at": None,
                       "finished_at": None, "summary": None, "proc": None,
                       "login": None, "login_checked_at": None, "columns": None,
-                      "columns_error": None, "auto_column": None, "auto": None})
+                      "columns_error": None, "auto_column": None, "auto": None, "batch": _batch_state()})
     reset_wish()
 
 
@@ -213,6 +220,15 @@ def save_accounts(text) -> dict:
     if len(text.encode("utf-8")) > ACCOUNTS_MAX_BYTES:
         return {"ok": False, "error": f"메모장 내용이 너무 깁니다({ACCOUNTS_MAX_BYTES // 1000}KB 이하로 줄여 주세요)."}
     p = accounts_path()
+    backup = backup_at = None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        if p.is_file() and p.read_text(encoding="utf-8-sig", errors="replace") != text:
+            backup_path = p.with_name(p.name + ".bak")
+            shutil.copyfile(p, backup_path)
+            backup, backup_at = backup_path.name, now_text()
+    except OSError:
+        pass
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="\r\n") as f:
@@ -220,7 +236,8 @@ def save_accounts(text) -> dict:
     except Exception as exc:
         return {"ok": False, "error": f"메모장에 저장하지 못했습니다({type(exc).__name__})."}
     res = read_accounts()
-    res.update({"ok": True, "saved": True, "saved_at": now_text()})
+    res.update({"ok": True, "saved": True, "saved_at": now_text(),
+                "backup": backup, "backup_at": backup_at})
     add_line(f"[메모장] 로그인 아이디 {res.get('count', 0)}개를 저장했습니다 · {p.name}")
     return res
 
@@ -858,7 +875,7 @@ def check_login() -> dict:
 def logout_kakao() -> dict:
     """카카오 로그아웃: 저장된 세션(쿠키 백업 + 브라우저 프로필)을 지운다.
 
-    다음에 [카카오 로그인 창 열기]로 다른 계정에도 로그인할 수 있다.
+    다음에 [🔑 로그인]으로 다른 계정에도 로그인할 수 있다.
     신청이 도는 중에는 세션이 필요하므로 거부한다.
     """
     if job_running():
@@ -868,7 +885,7 @@ def logout_kakao() -> dict:
         return {"ok": False, "error": "로그인 창이 열려 있습니다. 그 창을 닫은 뒤에 다시 눌러 주세요."}
     res = main.logout(quiet=True)
     state = {"state": "none",
-             "detail": "로그아웃됨 — [카카오 로그인 창 열기]로 다시 로그인해 주세요."}
+             "detail": "로그아웃됨 — [🔑 로그인]으로 다시 로그인해 주세요."}
     with STATE["lock"]:
         STATE["login"] = state
         STATE["login_checked_at"] = now_text()
@@ -881,6 +898,14 @@ def logout_kakao() -> dict:
             "error": None if res.get("ok") else res.get("detail")}
 
 
+def sort_participation(columns: list) -> list:
+    def sort_key(column):
+        pct = column.get("pct")
+        return pct is None, pct if pct is not None else 0, column["name"]
+
+    return sorted(columns, key=sort_key)
+
+
 def notion_stats(refresh: bool = False) -> dict:
     """📊 계정별 참여율 — 노션 계정 열별 체크율(%)만 돌려준다(30초 캐시, 실패는 캐시 안 함)."""
     cfg = main.load_notion_config()
@@ -891,6 +916,7 @@ def notion_stats(refresh: bool = False) -> dict:
     except Exception as exc:
         res = {"ok": False, "error": f"노션 조회 실패: {type(exc).__name__}: {str(exc)[:120]}"}
     if res.get("ok"):
+        res = {**res, "columns": sort_participation(res.get("columns") or [])}
         add_line(f"[참여율] {main.stats_line(res)}")
     else:
         add_line(f"[참여율] {res.get('error')}")
@@ -902,12 +928,24 @@ def notion_stats(refresh: bool = False) -> dict:
 #   · 비밀번호는 화면·로그·응답 어디에도 남기지 않고 main.run_auto_login 으로만 넘긴다.
 #   · 저장은 사용자가 체크했을 때만(Windows DPAPI · credentials.dat · 이 PC에만).
 # ---------------------------------------------------------------------------
-def _auto_blocked() -> str | None:
+def login_branch(login_id) -> dict:
+    login_id = normalize_login_id(login_id)
+    saved = bool(login_id and main.load_credentials(login_id))
+    if not login_id:
+        mode, detail = "pick", "로그인할 아이디를 골라 주세요."
+    elif saved:
+        mode, detail = "auto", "이 PC에 저장된 암호로 바로 로그인합니다."
+    else:
+        mode, detail = "password", "저장된 암호가 없습니다 — 비밀번호를 입력해 주세요."
+    return {"ok": True, "login_id": login_id, "mode": mode, "saved": saved, "detail": detail}
+
+
+def _auto_blocked(action: str = "자동 로그인") -> str | None:
     if job_running():
-        return "자동 신청이 도는 중입니다. 끝난 뒤에 자동 로그인해 주세요."
+        return f"자동 신청이 도는 중입니다. 끝난 뒤에 {action}해 주세요."
     with WISH["lock"]:
         if WISH.get("phase") == "running":
-            return "위시 정리가 도는 중입니다. 끝난 뒤에 자동 로그인해 주세요."
+            return f"위시 정리가 도는 중입니다. 끝난 뒤에 {action}해 주세요."
     proc = STATE.get("proc")
     if proc is not None and proc.poll() is None:
         return "로그인 창이 이미 열려 있습니다. 그 창을 닫은 뒤에 다시 눌러 주세요."
@@ -917,7 +955,7 @@ def _auto_blocked() -> str | None:
 
 
 def start_auto_login(login_id: str = "", password: str = "", save: bool = False) -> dict:
-    """웹 [🔐 자동 로그인] — 백그라운드 스레드로 main.run_auto_login 을 돌린다.
+    """웹 [🔑 로그인] — 백그라운드 스레드로 main.run_auto_login 을 돌린다.
 
     반환값에는 비밀번호를 담지 않는다. 화면은 로그(/api/log)로 진행 상황을 본다.
     """
@@ -965,13 +1003,15 @@ def start_auto_login(login_id: str = "", password: str = "", save: bool = False)
     return {"ok": True, "login_id": login_id, "save": save}
 
 
-def delete_saved_password() -> dict:
-    """[저장된 암호 삭제] — credentials.dat 만 지운다(로그인 세션은 그대로)."""
+def delete_saved_password(login_id: str = "") -> dict:
+    """[저장된 암호 삭제] — 그 계정의 암호(없으면 credentials.dat 전체)만 지운다(로그인 세션은 그대로)."""
     if job_running():
         return {"ok": False, "error": "자동 신청이 도는 중입니다. 끝난 뒤에 지워 주세요."}
-    res = main.delete_credentials()
+    login_id = normalize_login_id(login_id)
+    res = main.delete_credentials(login_id or None)
     if res.get("ok"):
-        add_line(f"[저장된 암호] {res.get('detail')}")
+        who = f"{login_id} 의 " if login_id else ""
+        add_line(f"[저장된 암호] {who}{res.get('detail')}")
     else:
         add_line(f"[저장된 암호] {res.get('error')}")
     return res
@@ -1095,7 +1135,7 @@ def _wish_work(kind: str, token: str = "", confirm_text: str = "") -> dict:
             try:
                 res = main.wish_remove(page, cand["productId"])
             except main.LoginRequired:
-                return _wish_fail("로그인이 풀려 멈췄습니다. [카카오 로그인 창 열기]로 다시 로그인해 주세요.", kind)
+                return _wish_fail("로그인이 풀려 멈췄습니다. [🔑 로그인]으로 다시 로그인해 주세요.", kind)
             if res.get("ok"):
                 deleted += 1
                 streak_fail = 0
@@ -1142,7 +1182,7 @@ def wish_preview() -> dict:
     try:
         return _wish_work("preview")
     except main.LoginRequired as exc:
-        message = "로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요."
+        message = "로그인 세션이 없습니다 — [🔑 로그인]으로 먼저 로그인해 주세요."
         return _wish_fail(f"{message} ({exc})" if str(exc) else message, "preview")
     except Exception as exc:
         return _wish_fail(f"위시 미리보기 중 오류: {type(exc).__name__}: {str(exc)[:120]}", "preview")
@@ -1164,7 +1204,7 @@ def wish_cleanup(token: str = "", confirm_text: str = "") -> dict:
     try:
         return _wish_work("cleanup", token, confirm_text)
     except main.LoginRequired as exc:
-        message = "로그인 세션이 없습니다 — [카카오 로그인 창 열기]로 먼저 로그인해 주세요."
+        message = "로그인 세션이 없습니다 — [🔑 로그인]으로 먼저 로그인해 주세요."
         return _wish_fail(f"{message} ({exc})" if str(exc) else message, "cleanup")
     except Exception as exc:
         return _wish_fail(f"위시 정리 중 오류: {type(exc).__name__}: {str(exc)[:120]}", "cleanup")
@@ -1246,6 +1286,7 @@ def api_status() -> dict:
         "version": APP_VERSION,
         "login": {**login, "checked_at": checked_at},
         "credential": main.credentials_state(),
+        "batch": batch_status(),
         "auto_login": {"running": auto_running, "login_id": auto.get("login_id"),
                         "started_at": auto.get("started_at")},
         "notion": notion,
@@ -1438,9 +1479,192 @@ def _run_main(argv: list):
     add_line(f"[종료] 코드 {rc}")
 
 
+def _run_main_collect(argv: list) -> tuple[int, list[str]]:
+    lines = []
+
+    def collect(line):
+        lines.append(line)
+        add_line(line)
+
+    writer = LineWriter(collect)
+    rc = -1
+    old_stdin = sys.stdin
+    try:
+        sys.stdin = io.StringIO("")
+        with contextlib.redirect_stdout(writer):
+            rc = main.main(argv)
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+    except Exception as exc:
+        collect(f"[오류] {type(exc).__name__}: {str(exc)[:160]}")
+    finally:
+        sys.stdin = old_stdin
+        writer.flush()
+    return rc, lines
+
+
+def batch_targets() -> list[str]:
+    targets, seen = [], set()
+    for row in read_accounts().get("accounts", []):
+        account = row["account"]
+        key = account.casefold()
+        if key not in seen:
+            seen.add(key)
+            if main.load_credentials(account):
+                targets.append(account)
+    return targets
+
+
+def start_batch(payload: dict) -> dict:
+    with STATE["lock"]:
+        if STATE["batch"]["running"]:
+            return {"ok": False, "error": "일괄 신청이 이미 도는 중입니다. 끝날 때까지 기다려 주세요."}
+        blocked = _auto_blocked("일괄 신청")
+        if blocked:
+            return {"ok": False, "error": blocked}
+        accounts = batch_targets()
+        if not accounts:
+            return {"ok": False, "error": "이 PC에 암호가 저장된 계정이 없습니다 — "
+                    "[로그인]에서 비밀번호를 한 번 입력하고 '이 PC에만 암호화 저장'을 체크해 주세요."}
+
+        main.reset_stop()
+        started_at = now_text()
+        batch = _batch_state()
+        batch.update(running=True, started_at=started_at, accounts=accounts)
+        thread = threading.Thread(target=_run_batch, args=(accounts, dict(payload)),
+                                  daemon=True, name="batch-job")
+        STATE.update(batch=batch, console=[], summary=None, phase="running", started_at=started_at,
+                     finished_at=None, job={"kind": "batch", "thread": thread, "argv": []})
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            error = f"일괄 신청을 시작하지 못했습니다({type(exc).__name__})."
+            batch.update(running=False, finished_at=now_text(), error=error)
+            STATE.update(phase="idle", job=None, finished_at=batch["finished_at"])
+            STATE["console"].append(f"[일괄] {error}")
+            return {"ok": False, "error": error}
+    return {"ok": True, "accounts": accounts, "count": len(accounts)}
+
+
+def batch_status() -> dict:
+    with STATE["lock"]:
+        batch = STATE["batch"]
+        return {**{key: batch[key] for key in ("running", "stopped", "started_at",
+                                              "finished_at", "summary", "error")},
+                "accounts": list(batch["accounts"]), "results": [dict(row) for row in batch["results"][:50]]}
+
+
+def _batch_stop_requested() -> bool:
+    return STATE["batch"]["stop"] or main.stop_requested()
+
+
+def _batch_logout() -> None:
+    result = main.logout(quiet=True)
+    with STATE["lock"]:
+        STATE.update(login=None, login_checked_at=None)
+    if result is not None and not result.get("ok"):
+        raise RuntimeError("카카오 세션을 지우지 못했습니다.")
+    add_line("[로그아웃] 다음 계정을 위해 세션을 지웠습니다.")
+
+
+def _batch_account(account: str, payload: dict, result: dict) -> None:
+    writer = LineWriter(add_line)
+    cred = None
+    try:
+        cred = main.load_credentials(account)
+        if not cred:
+            result["error"] = "저장된 암호 없음"
+            return
+        try:
+            with contextlib.redirect_stdout(writer):
+                rc = main.run_auto_login(login_id=account, password=cred["password"], save=False)
+        finally:
+            writer.flush()
+        if rc != 0:
+            result.update(rc=rc, error=f"로그인 실패(코드 {rc})")
+            return
+        if check_login().get("state") != "ok":
+            result["error"] = "로그인 세션을 확인하지 못했습니다."
+            return
+        result["login"] = True
+        if _batch_stop_requested():
+            return
+        argv = build_argv({**payload, "column": None})
+        if _batch_stop_requested():
+            return
+        add_line(f"[2/3] 자동 신청 실행 — python main.py {' '.join(argv)}")
+        rc, lines = _run_main_collect(argv)
+        result.update(_parse_summary(lines), rc=rc)
+        if rc != 0:
+            result["error"] = f"자동 신청 실패(코드 {rc})"
+    except (Exception, SystemExit) as exc:
+        result["error"] = f"계정 처리 중 오류({type(exc).__name__})"
+    finally:
+        if cred:
+            _batch_logout()
+
+
+def _run_batch(accounts: list, payload: dict) -> None:
+    with STATE["lock"]:
+        batch = STATE["batch"]
+        batch["accounts"] = list(accounts)
+    totals = {"ok": 0, "skip": 0, "fail": 0}
+    succeeded = 0
+    error = None
+    try:
+        add_line(f"[일괄] 저장된 암호 계정 {len(accounts)}개 — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
+        # 자동 로그인은 기존 세션을 재사용하므로 첫 계정도 새로운 세션에서 시작한다.
+        if not _batch_stop_requested() and (Path(main.STATE_FILE).exists() or Path(main.PROFILE_DIR).exists()):
+            _batch_logout()
+        for account in accounts:
+            if _batch_stop_requested():
+                break
+            result = {"account": account, "login": False, "rc": None, "ok": 0, "skip": 0, "fail": 0,
+                      "wish": None, "win": None, "error": None, "started": now_text()}
+            add_line(f"[1/3] 계정 {account} — 로그인 중…")
+            try:
+                _batch_account(account, payload, result)
+            except Exception as exc:
+                error = f"세션 정리 중 오류({type(exc).__name__}) — 카카오 세션을 확인해 주세요."
+                result["error"] = " · ".join(filter(None, (result["error"], error)))
+            finally:
+                result.update(finished=now_text(), stopped=bool(_batch_stop_requested()))
+                with STATE["lock"]:
+                    batch["results"].append(result)
+            succeeded += int(result["login"] and result["rc"] == 0 and not result["error"])
+            for key in ("ok", "skip", "fail"):
+                totals[key] += result[key]
+            for key in ("notion", "wish", "win"):
+                if result.get(key) is not None:
+                    pair = totals.setdefault(key, [0, 0])
+                    pair[0] += result[key][0]
+                    pair[1] += result[key][1]
+            if error:
+                break
+    except (Exception, SystemExit) as exc:
+        error = f"일괄 신청 중 오류({type(exc).__name__})"
+    finally:
+        if error:
+            add_line(f"[일괄] {error}")
+        summary = (f"[일괄] 끝 — 계정 {len(accounts)}개 중 성공 {succeeded}개 · "
+                   f"응모 성공 {totals['ok']} / 스킵 {totals['skip']} / 실패 {totals['fail']}")
+        add_line(summary)
+        for row in batch["results"]:
+            detail = row["error"] or ("중단됨" if row["stopped"] else
+                                      f"응모 성공 {row['ok']} / 스킵 {row['skip']} / 실패 {row['fail']}")
+            add_line(f"[일괄] {row['account']} — {detail}")
+        with STATE["lock"]:
+            stopped = bool(_batch_stop_requested())
+            finished_at = now_text()
+            rc = int(bool(error or any(row["error"] for row in batch["results"])))
+            STATE.update(summary={"rc": rc, "stopped": stopped, "batch": True, **totals},
+                         phase="idle", finished_at=finished_at)
+            batch.update(running=False, stopped=stopped, finished_at=finished_at, summary=summary, error=error)
+
+
 def job_running() -> bool:
     job = STATE["job"]
-    return bool(job and job.get("thread") and job["thread"].is_alive())
+    return STATE["batch"]["running"] or bool(job and job.get("thread") and job["thread"].is_alive())
 
 
 def start_job(payload: dict) -> dict:
@@ -1462,14 +1686,21 @@ def start_job(payload: dict) -> dict:
 
 
 def stop_job() -> dict:
-    main.request_stop()
+    with STATE["lock"]:
+        main.request_stop()
+        batch_running = STATE["batch"]["running"]
+        if batch_running:
+            STATE["batch"]["stop"] = True
     proc = STATE.get("proc")
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
         except Exception:
             pass
-    add_line("[안내] 중단 요청 — 지금 신청 중인 상품까지만 마치고 멈춥니다.")
+    if batch_running:
+        add_line("[안내] 중단 요청 — 지금 신청 중인 계정의 응모만 마치고 로그아웃한 뒤 멈춥니다.")
+    else:
+        add_line("[안내] 중단 요청 — 지금 신청 중인 상품까지만 마치고 멈춥니다.")
     return {"ok": True}
 
 
@@ -1482,6 +1713,8 @@ def login_argv(login_id: str = "") -> list:
 
 
 def start_login(login_id: str = "") -> dict:
+    if STATE["batch"]["running"]:
+        return {"ok": False, "error": "일괄 신청이 도는 중입니다. 끝난 뒤에 로그인해 주세요."}
     proc = STATE.get("proc")
     if proc is not None and proc.poll() is None:
         return {"ok": False, "error": "이미 로그인 창이 열려 있습니다."}
@@ -1601,6 +1834,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, PAGE_HTML, "text/html; charset=utf-8")
         elif path == "/api/status":
             self._json(api_status())
+        elif path == "/api/login-branch":
+            query = urllib.parse.parse_qs(parsed.query)
+            self._json(login_branch((query.get("id") or [""])[0]))
         elif path == "/api/winners":
             self._json(winners_overview())
         elif path == "/api/log":
@@ -1654,6 +1890,8 @@ class Handler(BaseHTTPRequestHandler):
                                notion_all=bool(payload.get("notion_all"))))
         elif path == "/api/start":
             self._json(start_job(payload))
+        elif path == "/api/batch-start":
+            self._json(start_batch(payload))
         elif path == "/api/stop":
             self._json(stop_job())
         elif path == "/api/login":
@@ -1681,7 +1919,7 @@ class Handler(BaseHTTPRequestHandler):
                                         payload.get("password") or "",
                                         bool(payload.get("save"))))
         elif path == "/api/credentials-delete":
-            self._json(delete_saved_password())
+            self._json(delete_saved_password(payload.get("login_id") or ""))
         elif path == "/api/logout":
             r = logout_kakao()
             self._json({"ok": r["ok"], "state": r.get("state"), "detail": r.get("state", {}).get("detail"),
@@ -1867,8 +2105,26 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .rate-chip.mid{background:#fff6e3;border-color:#f0d9a4;color:#8a6400}
   .rate-chip.low{background:#fdeaea;border-color:#f2c2c2;color:#a52525}
   .rate-chip.none{background:#f1f2f4;border-color:#e1e3e8;color:#6b7280}
+  .modal.wide{max-width:640px}
+  /* v3.3 — 접힌 당첨 기록 · 탭 · 저장된 암호 목록 */
+  button.win-head{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
+        font:inherit;font-size:14px;font-weight:700;color:var(--text);background:transparent;border:0;
+        padding:0;cursor:pointer;text-align:left}
+  button.win-head .win-caret{color:var(--muted);font-size:12px;display:inline-block;transition:.15s}
+  button.win-head[aria-expanded="true"] .win-caret{transform:rotate(90deg)}
+  .win-body{margin-top:14px}
+  .tabs{display:flex;gap:6px;margin:12px 0 10px}
+  .tabs button{font:inherit;font-size:13px;font-weight:600;padding:8px 13px;border-radius:9px;cursor:pointer;
+        border:1px solid var(--line);background:var(--bg);color:var(--muted)}
+  .tabs button.on{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+  .cred-row{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:8px 10px;
+        border:1px solid var(--line);border-radius:10px;margin-bottom:6px}
+  .cred-row .who{word-break:break-all;font-size:14px}
+  .cred-row .btn{padding:6px 10px;font-size:13px}
+  .cred-list:empty::before{content:"이 PC에 저장된 암호가 없습니다.";color:var(--muted);font-size:13px}
   footer{color:var(--muted);font-size:12px;text-align:center;margin-top:22px}
-  @media (max-width:640px){.wrap{padding:16px 12px 48px}h1{font-size:18px}.card{padding:14px}}
+  @media (max-width:640px){.wrap{padding:16px 12px 48px}h1{font-size:18px}.card{padding:14px}
+    .pills .btn{padding:9px 12px;font-size:13px} .modal{padding:14px} .modal.wide{max-width:100%}}
 </style>
 </head>
 <body>
@@ -1877,14 +2133,12 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <h1>카카오 체험단 자동 신청<small>내 PC용 조종판 · 127.0.0.1 전용 · v<span id="ver">-</span></small></h1>
     <div class="pills">
       <span id="loginPill" class="pill"><i class="dot"></i>로그인 확인 중…</span>
-      <button class="btn" id="btnAutoLogin">🔐 자동 로그인</button>
-      <button class="btn" id="btnCheckLogin">로그인 확인</button>
-      <button class="btn" id="btnLogin">카카오 로그인 창 열기</button>
-      <button class="btn" id="btnLogout">로그아웃(세션 삭제)</button>
-      <button class="btn" id="btnDeletePassword">저장된 암호 삭제</button>
+      <button class="btn primary" id="btnLogin">🔑 로그인</button>
+      <button class="btn" id="btnLogout">🚪 로그아웃</button>
+      <button class="btn" id="btnBatch" title="이 PC에 암호가 저장된 계정을 차례로 로그인 → 참여 → 로그아웃">▶ 자동로그인 모두 참여</button>
     </div>
   </header>
-  <p class="hint" style="margin:-8px 0 16px">한 화면에서 끝납니다 — ① [카카오 로그인 창 열기]를 누르고 <b>팝업에서 아이디를 고르면</b> 로그인 창이 열립니다(처음 한 번 · 아이디는 미리 채워지고 비밀번호 칸으로 커서 이동 — 비밀번호만 치고 Enter) → ② 기록할 담당자 열(닉네임과 비슷한 열은 자동 선택) → ③ [후보 목록 불러오기] → ④ [자동 신청 시작]</p>
+  <p class="hint" style="margin:-8px 0 16px">한 화면에서 끝납니다 — ① [🔑 로그인]을 누르면 <b>저장된 암호가 있는 계정은 바로 로그인</b>되고, 없는 계정은 <b>비밀번호 입력창</b>이 뜹니다 → ② 기록할 담당자 열(닉네임과 비슷한 열은 자동 선택) → ③ [후보 목록 불러오기] → ④ [자동 신청 시작]. 여러 계정을 손대지 않고 한 번에 돌리려면 <b>[▶ 자동로그인 모두 참여]</b>.</p>
 
   <section class="card">
     <h2>카카오 로그인 아이디 <span class="muted" id="accountsNote" style="font-weight:400;text-transform:none;letter-spacing:0"></span></h2>
@@ -1892,22 +2146,19 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <label class="field">저장된 아이디 (accounts.txt)
         <select id="loginId"><option value="">(확인 중…)</option></select>
       </label>
-      <button class="btn" id="btnReloadAccounts" type="button">↻ 메모장 불러오기</button>
-      <button class="btn" id="btnEditAccounts" type="button">📝 메모장 편집</button>
-      <button class="btn" id="btnManageAccounts" type="button">⚙ 아이디 관리</button>
+      <button class="btn" id="btnManageAccounts" type="button">🗂 아이디 관리</button>
     </div>
-    <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있고, <b>[카카오 로그인 창 열기]를 누르면 팝업에서 골라 바로 열 수 있습니다</b>(↑/↓·1~9·Enter=열기, Esc=닫기). 고른 아이디는 로그인 화면 <b>아이디 칸에 미리 채워지고 커서는 비밀번호 칸으로 이동</b>합니다 — 마우스 없이 비밀번호만 치고 Enter. <b>[🔐 자동 로그인]</b>은 비밀번호까지 채워 한 번에 끝냅니다(원하면 이 PC에만 암호화 저장).</p>
+    <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있습니다. <b>[🗂 아이디 관리]</b> 하나에 목록 추가·수정·삭제와 <b>메모장 편집</b>이 모두 들어 있습니다. <b>[🔑 로그인]</b>은 고른 아이디로 로그인하고, 저장된 암호가 없을 때만 비밀번호를 묻습니다.</p>
     <p class="hint" id="credHint" style="margin-top:-4px"></p>
     <div class="banner" id="accountsBanner"></div>
-    <div id="accountsEditor" style="display:none">
-      <p class="hint" style="margin-top:12px">한 줄에 하나씩: <code>아이디</code> 또는 <code>별명 | 아이디</code> · <code>#</code> 뒤는 주석으로 무시합니다.</p>
-      <textarea id="accountsText" spellcheck="false" rows="9" placeholder="예)&#10;myid@kakao.com&#10;엄마 | mom@kakao.com&#10;나 | 010-1234-5678"></textarea>
-      <div class="row" style="margin-top:10px">
-        <button class="btn primary" id="btnSaveAccounts" type="button">메모장에 저장</button>
-        <button class="btn" id="btnCloseAccounts" type="button">닫기</button>
-        <span class="muted" id="accountsEditState"></span>
+    <details class="admin" id="acctAdvanced">
+      <summary>⚙ 고급 — 로그인 확인 · 직접 로그인 창</summary>
+      <div class="row">
+        <button class="btn" id="btnCheckLogin" type="button">로그인 확인</button>
+        <button class="btn" id="btnLoginWindow" type="button">카카오 로그인 창 열기(직접 입력)</button>
+        <span class="muted">5초마다 자동 확인합니다. 캡차·2단계 인증이 뜰 때만 직접 로그인 창을 쓰면 됩니다.</span>
       </div>
-    </div>
+    </details>
   </section>
 
   <section class="card">
@@ -1924,9 +2175,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <p class="hint" id="columnHint">노션 토큰·DB ID 는 <b>한 번 저장하면 다시 묻지 않습니다.</b> 이번 실행에서 <b>어느 담당자 열에 기록할지</b>만 고르면 됩니다. 고른 열은 다음 실행의 기본값으로 기억됩니다. <b>카카오 로그인 계정 이름(닉네임)과 비슷한 담당자 열은 자동으로 골라집니다.</b></p>
     <div class="row">
       <button class="btn" id="btnNotionStats" type="button">📊 계정별 참여율</button>
-      <span class="muted" id="statsNote">진행 중 행 기준 · 누를 때마다 새로 조회</span>
+      <span class="muted" id="statsNote">진행 중 행 기준 · 누르면 낮은 순서로 팝업</span>
     </div>
-    <div class="rate-chips" id="notionStats" style="display:none"></div>
     <div class="banner" id="columnBanner"></div>
     <details class="admin" id="notionAdmin">
       <summary>⚙ 설정 변경 (토큰·DB ID — 처음 한 번만 / 거의 쓸 일 없음)</summary>
@@ -1996,43 +2246,6 @@ PAGE_HTML = r"""<!DOCTYPE html>
   </section>
 
   <section class="card">
-    <h2>미리보기</h2>
-    <div class="row">
-      <button class="btn primary" id="btnPreview">후보 목록 불러오기</button>
-      <span class="muted" id="previewState">아직 불러오지 않았습니다.</span>
-    </div>
-    <div class="summary" id="previewSummary" style="display:none"></div>
-    <div class="tbl-wrap empty" id="tblWrap">
-      <table>
-        <thead><tr>
-          <th class="num">#</th><th>상품명</th><th>브랜드</th>
-          <th class="num">신청/모집</th><th class="num">마감</th><th>카테고리</th>
-        </tr></thead>
-        <tbody id="tblBody"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>당첨 기록 <span class="muted" id="winNote" style="font-weight:400;text-transform:none;letter-spacing:0"></span></h2>
-    <div class="row">
-      <label class="field">계정
-        <select id="winAccount"><option value="">전체 계정</option></select>
-      </label>
-      <button class="btn" id="btnReloadWinners" type="button">↻ 당첨 기록 새로고침</button>
-      <span class="muted" id="winUpdated"></span>
-    </div>
-    <div class="summary" id="winSummary" style="display:none"></div>
-    <div class="tbl-wrap empty" id="winTblWrap">
-      <table>
-        <thead><tr><th>계정</th><th>상품명</th><th>브랜드</th><th class="num">배송예정</th><th class="num">후기마감</th><th>확인시각</th></tr></thead>
-        <tbody id="winTblBody"></tbody>
-      </table>
-    </div>
-    <p class="hint">③ 당첨 확인을 실행하면 <b>계정별로</b> 여기에 쌓입니다(<code>kakao_winners.json</code>). 상품명을 누르면 신청 상세가 열립니다. 배송예정·후기마감은 <b>한국 시간</b> 기준 날짜로 보여 줍니다.</p>
-  </section>
-
-  <section class="card">
     <h2>실행</h2>
     <div class="row">
       <button class="btn primary" id="btnStart">자동 신청 시작</button>
@@ -2058,6 +2271,17 @@ PAGE_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="card" id="batchCard" style="display:none">
+    <h2>▶ 계정별 일괄 참여 결과 <span class="muted" id="batchNote" style="font-weight:400;text-transform:none;letter-spacing:0"></span></h2>
+    <div class="summary" id="batchSummary"></div>
+    <div class="tbl-wrap" id="batchTblWrap" style="margin-top:10px">
+      <table>
+        <thead><tr><th>계정</th><th>로그인</th><th class="num">성공</th><th class="num">스킵</th><th class="num">실패</th><th class="num">위시</th><th class="num">당첨</th><th>비고</th></tr></thead>
+        <tbody id="batchTblBody"></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="card">
     <h2>위시 정리 <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· 발표 끝난 체험단 위시 정리</span></h2>
     <div class="row">
@@ -2078,72 +2302,153 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <pre id="wishLog" style="display:none"></pre>
   </section>
 
+  <section class="card">
+    <button type="button" class="win-head" id="winToggle" aria-expanded="false" aria-controls="winBody">
+      <span>🏆 당첨 기록 <span class="muted" id="winCount" style="font-weight:400">(–)</span></span>
+      <span class="win-caret" aria-hidden="true">▸</span>
+    </button>
+    <div class="win-body" id="winBody" hidden>
+      <div class="row">
+        <label class="field">계정
+          <select id="winAccount"><option value="">전체 계정</option></select>
+        </label>
+        <button class="btn" id="btnReloadWinners" type="button">↻ 당첨 기록 새로고침</button>
+        <span class="muted" id="winUpdated"></span>
+      </div>
+      <div class="summary" id="winSummary" style="display:none"></div>
+      <div class="tbl-wrap empty" id="winTblWrap">
+        <table>
+          <thead><tr><th>계정</th><th>상품명</th><th>브랜드</th><th class="num">배송예정</th><th class="num">후기마감</th><th>확인시각</th></tr></thead>
+          <tbody id="winTblBody"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="winNote">③ 당첨 확인을 실행하면 <b>계정별로</b> 여기에 쌓입니다(<code>kakao_winners.json</code>). 상품명을 누르면 신청 상세가 열립니다. 배송예정·후기마감은 <b>한국 시간</b> 기준 날짜로 보여 줍니다.</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>미리보기 <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">· 맨 마지막 단계</span></h2>
+    <div class="row">
+      <button class="btn primary" id="btnPreview">후보 목록 불러오기</button>
+      <span class="muted" id="previewState">아직 불러오지 않았습니다.</span>
+    </div>
+    <div class="summary" id="previewSummary" style="display:none"></div>
+    <div class="tbl-wrap empty" id="tblWrap">
+      <table>
+        <thead><tr>
+          <th class="num">#</th><th>상품명</th><th>브랜드</th>
+          <th class="num">신청/모집</th><th class="num">마감</th><th>카테고리</th>
+        </tr></thead>
+        <tbody id="tblBody"></tbody>
+      </table>
+    </div>
+  </section>
+
   <footer>이 화면은 이 PC 안에서만 열립니다 · 외부 전송 없음 · <span id="foot">표준 라이브러리만 사용</span></footer>
 </div>
 
-<!-- 로그인 아이디 선택 팝업: [카카오 로그인 창 열기]를 누르면 저장된 아이디를 여기서 고른다 -->
+<!-- 로그인 아이디 선택 팝업: 고급의 [카카오 로그인 창 열기]를 누르면 저장된 아이디를 여기서 고른다 -->
 <div class="modal-back" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
   <div class="modal">
-    <h3 id="loginModalTitle" tabindex="-1">카카오 로그인 아이디 선택
+    <h3 id="loginModalTitle" tabindex="-1">카카오 로그인 창 — 아이디 선택
       <span class="muted" id="loginModalCount" style="font-weight:400;font-size:13px"></span></h3>
-    <p class="hint">클릭하거나 <b>↑</b>/<b>↓</b> 이동 · <b>1~9</b> 바로 선택 · <b>Enter</b> 열기 · <b>Esc</b> 닫기</p>
+    <p class="hint">클릭하거나 <b>↑</b>/<b>↓</b> 이동 · <b>1~9</b> 바로 선택 · <b>Enter</b> 열기 · <b>Esc</b> 닫기. 고른 아이디는 로그인 창 아이디 칸에 미리 채워지고 커서는 비밀번호 칸으로 갑니다.</p>
     <div class="modal-list acct-grid" id="loginModalList"></div>
     <div class="modal-foot">
-      <button class="btn" id="btnLoginManage" type="button">✏️ 아이디 관리</button>
+      <button class="btn" id="btnLoginManage" type="button">🗂 아이디 관리</button>
       <button class="btn" id="btnLoginNoId" type="button">(아이디 입력 없이 그냥 열기)</button>
       <button class="btn" id="btnLoginModalClose" type="button">닫기</button>
     </div>
   </div>
 </div>
 
-<!-- 자동 로그인 팝업: 아이디·비밀번호를 한 번에 채워 로그인 -->
+<!-- 로그인 팝업: 저장된 암호가 없는 계정만 여기서 비밀번호를 받는다 -->
 <div class="modal-back" id="autoModal" role="dialog" aria-modal="true" aria-labelledby="autoModalTitle">
   <div class="modal">
-    <h3 id="autoModalTitle" tabindex="-1">🔐 자동 로그인</h3>
-    <p class="hint">아이디와 비밀번호를 채우고 로그인 버튼까지 누릅니다. 성공하면 세션을 저장해 다음 실행은 로그인 없이 바로 시작합니다. 캡차·2단계 인증·다른 기기 확인이 뜨면 <b>자동으로 넘기지 않고</b> 열린 창을 앞에 보여 주며 멈춥니다.</p>
+    <h3 id="autoModalTitle" tabindex="-1">🔑 로그인 — 비밀번호 입력</h3>
+    <p class="hint">아이디·비밀번호를 채우고 로그인 버튼까지 누릅니다. 캡차·2단계 인증·다른 기기 확인이 뜨면 <b>자동으로 넘기지 않고</b> 열린 창을 앞에 보여 주며 멈춥니다.</p>
+    <p class="hint" id="loginBranch" style="margin-top:-2px"></p>
     <div class="row">
       <label class="field">카카오 아이디
         <select id="autoLoginId"><option value="">(아이디 없음)</option></select>
       </label>
       <label class="field">비밀번호 <span class="muted" id="autoPwNote"></span>
-        <input type="password" id="autoPassword" autocomplete="current-password" spellcheck="false" placeholder="저장된 암호가 있으면 비워 둘 수 있습니다">
+        <input type="password" id="autoPassword" autocomplete="current-password" spellcheck="false" placeholder="비밀번호">
       </label>
     </div>
     <label class="check" style="margin-top:6px">
       <input type="checkbox" id="autoSave"> 이 PC에만 암호화 저장 (Windows DPAPI · 기본: 저장 안 함)
     </label>
-    <p class="hint">저장하면 프로그램 폴더의 <code>credentials.dat</code> 하나에 DPAPI(이 PC·이 윈도우 계정 전용) 암호문으로만 남습니다. 평문·클라우드·깃허브로는 가지 않으며, 화면·로그·보고에도 비밀번호를 남기지 않습니다(●●●●).</p>
+    <p class="hint">저장하면 프로그램 폴더의 <code>credentials.dat</code> 하나에 <b>계정별로</b> DPAPI(이 PC·이 윈도우 계정 전용) 암호문으로만 남습니다. 저장한 계정은 다음부터 [🔑 로그인] 한 번으로 끝나고, [▶ 자동로그인 모두 참여]가 이 계정들을 차례로 돌립니다. 평문·클라우드·깃허브로는 가지 않으며 화면·로그에도 비밀번호를 남기지 않습니다(●●●●).</p>
     <div class="banner" id="autoBanner"></div>
     <div class="modal-foot">
       <span class="muted" id="autoFootNote"></span>
       <span style="display:flex;gap:8px">
-        <button class="btn primary" id="btnAutoRun" type="button">자동 로그인 실행</button>
+        <button class="btn primary" id="btnAutoRun" type="button">로그인</button>
         <button class="btn" id="btnAutoClose" type="button">닫기</button>
       </span>
     </div>
   </div>
 </div>
 
-<!-- 아이디 관리 팝업: 추가·수정·삭제 → accounts.txt 에 바로 저장 -->
+<!-- 아이디 관리 팝업: 목록 추가·수정·삭제 + 메모장 편집 + 저장된 암호 삭제 -->
 <div class="modal-back" id="acctModal" role="dialog" aria-modal="true" aria-labelledby="acctModalTitle">
-  <div class="modal">
-    <h3 id="acctModalTitle" tabindex="-1">카카오 로그인 아이디 관리</h3>
-    <p class="hint">추가·수정·삭제한 내용은 <code>accounts.txt</code> 에 바로 저장됩니다(이 PC에만 · 깃허브에 올라가지 않음).</p>
-    <div class="modal-list" id="acctModalList"></div>
-    <div class="row" style="margin-top:10px">
-      <label class="field">표시명·메모 <span class="muted">(선택)</span>
-        <input type="text" id="acctLabel" maxlength="40" placeholder="예) 엄마" autocomplete="off" spellcheck="false">
-      </label>
-      <label class="field">카카오 아이디
-        <input type="text" id="acctValue" maxlength="120" placeholder="예) mom@kakao.com" autocomplete="off" spellcheck="false">
-      </label>
-      <button class="btn primary" id="btnAcctSave" type="button">추가</button>
-      <button class="btn" id="btnAcctCancelEdit" type="button" style="display:none">수정 취소</button>
+  <div class="modal wide">
+    <h3 id="acctModalTitle" tabindex="-1">🗂 아이디 관리</h3>
+    <p class="hint">여기서 고친 내용은 <code>accounts.txt</code> 에 바로 저장됩니다(이 PC에만 · 깃허브에 올라가지 않음).</p>
+    <div class="tabs" role="tablist">
+      <button type="button" id="tabAcctList" class="on" role="tab">목록</button>
+      <button type="button" id="tabAcctNote" role="tab">메모장 편집</button>
     </div>
+    <div id="paneAcctList">
+      <div class="modal-list" id="acctModalList"></div>
+      <div class="row" style="margin-top:10px">
+        <label class="field">표시명·메모 <span class="muted">(선택)</span>
+          <input type="text" id="acctLabel" maxlength="40" placeholder="예) 엄마" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">카카오 아이디
+          <input type="text" id="acctValue" maxlength="120" placeholder="예) mom@kakao.com" autocomplete="off" spellcheck="false">
+        </label>
+        <button class="btn primary" id="btnAcctSave" type="button">추가</button>
+        <button class="btn" id="btnAcctCancelEdit" type="button" style="display:none">수정 취소</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn" id="btnReloadAccounts" type="button">↻ 메모장 불러오기</button>
+        <span class="muted">윈도우 메모장에서 직접 고쳤을 때 누르세요.</span>
+      </div>
+    </div>
+    <div id="paneAcctNote" style="display:none">
+      <p class="hint" style="margin-top:0">한 줄에 하나씩: <code>아이디</code> 또는 <code>별명 | 아이디</code> · <code>#</code> 뒤는 주석으로 무시합니다.</p>
+      <textarea id="accountsText" spellcheck="false" rows="10" placeholder="예)&#10;myid@kakao.com&#10;엄마 | mom@kakao.com&#10;나 | 010-1234-5678"></textarea>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="btnSaveAccounts" type="button">메모장에 저장</button>
+        <span class="muted" id="accountsEditState"></span>
+      </div>
+      <p class="hint">저장할 때 이전 내용은 <code>accounts.txt.bak</code> 로 1부 백업됩니다.</p>
+    </div>
+    <p class="hint" style="margin:14px 0 6px"><b>이 PC에 저장된 암호</b> <span class="muted" id="credListNote"></span></p>
+    <div class="cred-list" id="credList"></div>
     <div class="banner" id="acctBanner"></div>
     <div class="modal-foot">
       <span class="muted" id="acctModalNote"></span>
       <button class="btn" id="btnAcctClose" type="button">닫기</button>
+    </div>
+  </div>
+</div>
+
+<!-- 계정별 참여율 팝업: 퍼센트 낮은 계정부터 -->
+<div class="modal-back" id="statsModal" role="dialog" aria-modal="true" aria-labelledby="statsModalTitle">
+  <div class="modal">
+    <h3 id="statsModalTitle" tabindex="-1">📊 계정별 참여율 <span class="muted" id="statsModalNote" style="font-weight:400;font-size:13px"></span></h3>
+    <p class="hint">진행 중 행 기준 · <b>퍼센트가 낮은 계정부터</b> 보여 줍니다. 열 때마다 노션에서 새로 읽습니다.</p>
+    <div class="modal-list" id="statsList" style="flex:none"></div>
+    <div class="banner" id="statsBanner"></div>
+    <div class="modal-foot">
+      <span class="muted" id="statsFoot"></span>
+      <span style="display:flex;gap:8px">
+        <button class="btn" id="btnStatsRefresh" type="button">↻ 새로고침</button>
+        <button class="btn" id="btnStatsClose" type="button">닫기</button>
+      </span>
     </div>
   </div>
 </div>
@@ -2157,6 +2462,7 @@ let busy = false;
 const LOGIN_ID_KEY = "kt_login_id";      /* 마지막으로 고른 로그인 아이디 */
 const ALARM_KEY = "kt_alarm_on";         /* 완료 알람 켜짐(기본 켜짐) */
 const SOUND_KEY = "kt_alarm_sound";      /* 알림음 켜짐 */
+const WIN_OPEN_KEY = "kt_winners_open";  /* 당첨 기록 펼침(기본: 접힘) */
 
 function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
@@ -2263,12 +2569,50 @@ function openAcctModal(){
   if(modalOpen) closeLoginModal();
   $("acctModal").style.display = "flex";
   resetAcctForm();
+  setAcctTab("list");
   banner($("acctBanner"), "", "");
-  loadAccounts(true).then(() => { renderAcctModal(); try{ $("acctValue").focus(); }catch(e){} });
+  loadAccounts(true).then(() => {
+    renderAcctModal();
+    renderCredList();
+    try{ $("acctValue").focus(); }catch(e){}
+  });
+  refreshStatus().then(renderCredList);   /* 저장된 암호 목록은 최신 상태로 */
 }
 
 function closeAcctModal(){
   $("acctModal").style.display = "none";
+}
+
+/* 목록 / 메모장 편집 탭 */
+function setAcctTab(which){
+  const list = which !== "note";
+  $("paneAcctList").style.display = list ? "block" : "none";
+  $("paneAcctNote").style.display = list ? "none" : "block";
+  $("tabAcctList").classList.toggle("on", list);
+  $("tabAcctNote").classList.toggle("on", !list);
+  if(!list){ try{ $("accountsText").focus(); }catch(e){} }
+}
+
+/* 이 PC에 저장된 암호(아이디별) — credentials.dat 는 아이디만 보여 준다 */
+function credIds(){
+  return ((credState && credState.ids) || []).map(x => String(x));
+}
+
+function renderCredList(){
+  const ids = credIds();
+  $("credListNote").textContent = ids.length ? `· ${ids.length}개 — [🔑 로그인]과 [▶ 자동로그인 모두 참여]가 이 계정들을 씁니다.` : "";
+  $("credList").innerHTML = ids.map(id =>
+    '<div class="cred-row"><span class="who">' + esc(id) + '</span>'
+    + '<button type="button" class="btn danger" data-cred="' + esc(id) + '">암호 삭제</button></div>').join("");
+}
+
+async function deleteCred(id){
+  if(!confirm(`'${id}' 의 저장된 암호를 지울까요?\n(카카오 로그인 세션은 그대로 — 다음 [🔑 로그인] 때 비밀번호를 다시 묻습니다)`)) return;
+  const r = await api("/api/credentials-delete", { login_id: id });
+  banner($("acctBanner"), r.ok ? (r.detail || "저장된 암호를 지웠습니다.") : (r.error || "지우지 못했습니다."),
+    r.ok ? "info" : "err");
+  await refreshStatus();
+  renderCredList();
 }
 
 function editAcct(account){
@@ -2368,8 +2712,8 @@ function autoLoginRows(){
 }
 
 function credMatches(id){
-  return !!(credState && credState.saved
-    && String(credState.login_id || "").toLowerCase() === String(id || "").toLowerCase());
+  const key = String(id || "").toLowerCase();
+  return !!key && credIds().some(x => x.toLowerCase() === key);
 }
 
 function updateAutoNote(){
@@ -2377,15 +2721,17 @@ function updateAutoNote(){
   const saved = credMatches(id);
   $("autoPwNote").textContent = saved ? "· 저장된 암호 있음(비워 두세요)" : "· 저장된 암호 없음";
   $("autoFootNote").textContent = saved ? "저장된 암호로 진행합니다" : "";
+  $("loginBranch").textContent = "";
 }
 
-async function openAutoModal(){
+async function openAutoModal(preferredId){
   if(!accounts.length){ try{ await loadAccounts(true); }catch(e){} }
   const { rows, cur } = autoLoginRows();
+  const want = preferredId || $("loginId").value || cur;
   $("autoLoginId").innerHTML = rows.length
     ? rows.map(r => `<option value="${esc(r.id)}">${esc(r.label)}</option>`).join("")
-    : `<option value="">(accounts.txt 에 아이디 없음 — [⚙ 아이디 관리])</option>`;
-  $("autoLoginId").value = rows.some(r => r.id === cur) ? cur : (rows[0] ? rows[0].id : "");
+    : `<option value="">(accounts.txt 에 아이디 없음 — [🗂 아이디 관리])</option>`;
+  $("autoLoginId").value = rows.some(r => r.id === want) ? want : (rows[0] ? rows[0].id : "");
   $("autoPassword").value = "";
   $("autoSave").checked = false;      /* 기본: 저장 안 함(사용자가 고를 때만) */
   banner($("autoBanner"), "");
@@ -2399,29 +2745,62 @@ function closeAutoModal(){
   autoModalOpen = false;
   $("autoModal").style.display = "none";
   $("autoPassword").value = "";       /* 화면에 남기지 않는다 */
-  try{ $("btnAutoLogin").focus(); }catch(e){}
+  try{ $("btnLogin").focus(); }catch(e){}
 }
 
-async function runAutoLogin(){
+/* 한 번의 로그인 요청 — 비밀번호는 이 함수 밖으로 나가지 않는다 */
+async function doAutoLogin(id, pw, save){
+  if(!id) return { ok: false, error: "아이디를 골라 주세요." };
+  if(!pw && !credMatches(id)) return { ok: false, error: "비밀번호를 입력해 주세요." };
+  if(save && !confirm("이 PC에만 암호를 암호화 저장할까요?\n(Windows DPAPI · credentials.dat · 깃허브·클라우드로 가지 않음)"))
+    return { ok: false, error: "저장을 취소했습니다." };
+  return await api("/api/auto-login", { login_id: id, password: pw, save: !!save });
+}
+
+async function runAutoLogin(){          /* 비밀번호 팝업의 [로그인] */
   const id = $("autoLoginId").value;
   const pw = $("autoPassword").value;
   const save = $("autoSave").checked;
   if(!id){ banner($("autoBanner"), "아이디를 골라 주세요.", "err"); return; }
   if(!pw && !credMatches(id)){ banner($("autoBanner"), "비밀번호를 입력해 주세요.", "err"); return; }
-  if(save && !confirm("이 PC에만 암호를 암호화 저장할까요?\n(Windows DPAPI · credentials.dat · 깃허브·클라우드로 가지 않음)")) return;
   const btn = $("btnAutoRun");
   btn.disabled = true;
   banner($("autoBanner"), "로그인 중… 열린 크롬 창을 확인해 주세요.", "info");
   try{
-    const r = await api("/api/auto-login", { login_id: id, password: pw, save });
+    const r = await doAutoLogin(id, pw, save);
     $("autoPassword").value = "";
-    if(!r.ok){ banner($("autoBanner"), r.error || "자동 로그인을 시작하지 못했습니다.", "err"); return; }
-    banner($("autoBanner"), "자동 로그인을 시작했습니다. 진행 상황은 아래 실행 로그에 나옵니다.", "info");
+    if(!r.ok){ banner($("autoBanner"), r.error || "로그인을 시작하지 못했습니다.", "err"); return; }
+    banner($("autoBanner"), "로그인을 시작했습니다 — 진행 상황은 아래 실행 로그에 나옵니다.", "info");
     closeAutoModal();
     await refreshStatus();
   } finally {
     btn.disabled = false;
   }
+}
+
+/* [🔑 로그인] — 저장된 암호가 있으면 바로, 없으면 비밀번호만 받는다 */
+async function openLoginFlow(){
+  const btn = $("btnLogin");
+  const id = $("loginId").value || "";
+  btn.disabled = true;
+  let branch = null;
+  try{ branch = await api("/api/login-branch?id=" + encodeURIComponent(id)); }
+  catch(e){ branch = null; }
+  finally { btn.disabled = false; }
+  if(!branch || branch.ok === false){
+    banner($("runBanner"), "로그인 상태를 확인하지 못했습니다 — 조종판과의 연결을 확인해 주세요.", "err");
+    return;
+  }
+  if(branch.mode === "auto"){
+    banner($("runBanner"), "저장된 암호로 로그인 중… 열린 크롬 창을 확인해 주세요.", "info");
+    const r = await doAutoLogin(branch.login_id, "", false);
+    if(!r.ok) banner($("runBanner"), r.error || "로그인을 시작하지 못했습니다.", "err");
+    await refreshStatus();
+    return;
+  }
+  openAutoModal(branch.login_id || id);
+  if(branch.mode === "pick") banner($("autoBanner"), "아이디를 고르고 비밀번호를 입력해 주세요.", "info");
+  $("loginBranch").textContent = branch.detail || "";
 }
 
 async function pickLoginItem(i){
@@ -2472,7 +2851,7 @@ async function doLogin(loginId){
   }
 }
 
-async function openLoginFlow(){
+async function openLoginWindow(){     /* 고급 — 직접 로그인 창(캡차·2단계 인증용) */
   if(openLoginModal()) return;      /* 저장된 아이디가 있으면 팝업에서 고른다 */
   await doLogin($("loginId").value || "");
 }
@@ -2611,10 +2990,11 @@ async function refreshStatus(){
   /* 저장된 자동 로그인 암호 상태 — 아이디(가림)만 보여 주고 비밀번호는 받지 않는다 */
   credState = st.credential || {};
   const autoJob = st.auto_login || {};
-  $("credHint").innerHTML = credState.saved
-    ? `이 PC에 저장된 암호: <b>있음</b> (${esc(credState.masked || credState.login_id || "")} · DPAPI) — [🔐 자동 로그인]이 비밀번호 없이 진행합니다.`
-    : "이 PC에 저장된 암호: <b>없음</b> — [🔐 자동 로그인]에서 한 번 입력하면 이 PC에만 암호화 저장할 수 있습니다.";
-  if(autoJob.running) setPill($("loginPill"), "warn", "자동 로그인 중… " + (autoJob.login_id || ""));
+  const creds = credIds();
+  $("credHint").innerHTML = creds.length
+    ? `이 PC에 저장된 암호: <b>${creds.length}개</b> (${esc(creds.join(", "))} · DPAPI) — [🔑 로그인]이 비밀번호 없이 진행하고, [▶ 자동로그인 모두 참여]가 이 계정들을 차례로 돌립니다.`
+    : "이 PC에 저장된 암호: <b>없음</b> — [🔑 로그인]에서 비밀번호를 한 번 입력하고 '이 PC에만 암호화 저장'을 체크하면 다음부터 한 번에 로그인합니다.";
+  if(autoJob.running) setPill($("loginPill"), "warn", "로그인 중… " + (autoJob.login_id || ""));
 
   const n = st.notion || {};
   if(n.state === "saved") setPill($("notionPill"), "ok", "노션 설정 저장됨 · " + (n.column || "열 없음"));
@@ -2674,37 +3054,57 @@ async function refreshStatus(){
       : `<option value="">(아직 없음 — [↻ DB 목록])</option>`;
   }
   if(dbs.length){ const cur = dbs.find(d => d.current); if(cur) dsel.value = cur.id; }
+  /* 일괄 참여 결과 카드 + 실행 중에는 로그인·일괄 시작 버튼을 잠근다(중복 클릭 방지) */
+  const batch = st.batch || {};
+  renderBatch(batch);
+  const busyNow = !!(st.job && st.job.running) || !!batch.running || !!autoJob.running;
+  $("btnLogin").disabled = busyNow;
+  $("btnBatch").disabled = busyNow;
   renderAlarm();     /* 크롬 알림 허용 상태는 브라우저 설정에서 바뀔 수 있어 주기적으로 다시 그린다 */
 }
 
-/* ── 계정별 참여율 — 퍼센트 칩만 한눈에 ──────────────── */
-async function toggleNotionStats(){
-  const box = $("notionStats");
-  if(box.dataset.open === "1"){        /* 다시 누르면 접기 */
-    box.style.display = "none";
-    box.dataset.open = "0";
-    return;
-  }
-  box.style.display = "flex";
-  box.dataset.open = "1";
-  box.innerHTML = '<span class="rate-chip none">조회 중…</span>';
-  $("statsNote").textContent = "노션에서 읽는 중…";
+/* ── 계정별 참여율 — 팝업에서 낮은 계정부터 ──────────── */
+function rateClass(p){
+  return (p === null || p === undefined) ? "none" : (p >= 90 ? "ok" : (p >= 70 ? "mid" : "low"));
+}
+
+function renderStats(r){
+  const cols = (r && r.columns) || [];
+  $("statsModalNote").textContent = cols.length ? "· " + cols.length + "개 · 낮은 순" : "";
+  const rows = cols.map(c =>
+    '<div class="cred-row"><span class="who">' + esc(c.name) + '</span>'
+    + '<span class="rate-chip ' + rateClass(c.pct) + '" title="체크 ' + (c.checked ?? 0) + ' / 대상 ' + (c.total ?? 0) + '행">'
+    + (c.pct === null || c.pct === undefined ? "–" : c.pct + "%") + '</span></div>');
+  $("statsList").innerHTML = rows.join("") || '<span class="muted">계정 열이 없습니다</span>';
+  $("statsFoot").textContent = "대상 " + r.target + "행"
+    + (r.excluded_deadline ? " · 마감 지난 " + r.excluded_deadline + "행 제외" : "")
+    + (r.deadline ? "" : " · 마감일 열 없음");
+}
+
+async function loadStats(){
+  $("statsList").innerHTML = '<span class="rate-chip none">조회 중…</span>';
+  $("statsModalNote").textContent = "";
+  $("statsFoot").textContent = "노션에서 읽는 중…";
+  banner($("statsBanner"), "", "");
   let r;
   try{ r = await api("/api/notion-stats", { refresh: true }); }
   catch(e){ r = { ok: false, error: "노션 조회 실패: 조종판과의 연결을 확인해 주세요." }; }
   if(!r || !r.ok){
-    box.innerHTML = '<span class="rate-chip low">' + esc((r && r.error) || "노션 조회 실패") + '</span>';
+    $("statsList").innerHTML = "";
+    banner($("statsBanner"), (r && r.error) || "노션 조회 실패", "err");
     $("statsNote").textContent = "조회 실패";
+    $("statsFoot").textContent = "";
     return;
   }
-  const cls = p => (p === null || p === undefined) ? "none" : (p >= 90 ? "ok" : (p >= 70 ? "mid" : "low"));
-  const chips = (r.columns || []).map(c =>
-    `<span class="rate-chip ${cls(c.pct)}" title="${esc(c.name + " · " + (c.checked ?? 0) + "/" + (c.total ?? 0))}">`
-    + `${esc(c.name)} ${c.pct === null || c.pct === undefined ? "–" : c.pct + "%"}</span>`).join("");
-  box.innerHTML = chips || '<span class="rate-chip none">계정 열이 없습니다</span>';
+  renderStats(r);
+  const lowest = (r.columns || [])[0];
   $("statsNote").textContent = "대상 " + r.target + "행"
-    + (r.excluded_deadline ? " · 마감 지난 " + r.excluded_deadline + "행 제외" : "")
-    + (r.deadline ? "" : " · 마감일 열 없음");
+    + (lowest ? " · 최저 " + lowest.name + " " + (lowest.pct === null || lowest.pct === undefined ? "–" : lowest.pct + "%") : "");
+}
+
+function openStats(){
+  $("statsModal").style.display = "flex";
+  loadStats();
 }
 
 /* ── 미리보기 ────────────────────────────────────────── */
@@ -2851,6 +3251,7 @@ function renderWinners(){
   const rows = filtered ? items.filter(item => item.account === select.value) : items;
 
   $("winNote").textContent = note || "";
+  $("winCount").textContent = "(" + (count || 0) + "건)";
   $("winUpdated").textContent = mtime ? "파일 수정 " + winDate(mtime, true) : "";
   const summary = $("winSummary");
   summary.style.display = "block";
@@ -2872,6 +3273,80 @@ function renderWinners(){
       + (link ? ' <small>' + link + ' title="신청 상세 열기">↗</a></small>' : "")
       + '</td></tr>';
   }).join("");
+}
+
+/* 당첨 기록 — 기본은 접힘, 누르면 펼침(새로고침해도 기억) */
+function setWinOpen(open){
+  $("winBody").hidden = !open;
+  $("winToggle").setAttribute("aria-expanded", open ? "true" : "false");
+  const caret = $("winToggle").querySelector(".win-caret");
+  if(caret) caret.textContent = open ? "▾" : "▸";
+  lsSet(WIN_OPEN_KEY, open ? "1" : "0");
+}
+
+/* 계정별 일괄 참여 결과 */
+function pairText(value){
+  return Array.isArray(value) ? (value[0] ?? "–") : "–";
+}
+
+function renderBatch(b){
+  const card = $("batchCard");
+  const running = !!(b && b.running);
+  const results = (b && b.results) || [];
+  if(!b || (!running && !results.length && !b.started_at)){ card.style.display = "none"; return; }
+  card.style.display = "block";
+  const accounts = b.accounts || [];
+  const loggedIn = results.filter(r => r.login).length;
+  const totals = results.reduce((acc, r) => {
+    acc.ok += Number(r.ok || 0); acc.skip += Number(r.skip || 0); acc.fail += Number(r.fail || 0);
+    return acc;
+  }, { ok: 0, skip: 0, fail: 0 });
+  $("batchNote").textContent = running ? "· 실행 중…" : (b.stopped ? "· 사용자 중단" : "· 끝남");
+  $("batchSummary").textContent = (running
+      ? `대상 ${accounts.length}개 중 ${results.length}개 처리 중 · `
+      : `대상 ${accounts.length}개 · 로그인 성공 ${loggedIn}개 · `)
+    + `응모 성공 ${totals.ok} / 스킵 ${totals.skip} / 실패 ${totals.fail}`
+    + (b.error ? ` · ${b.error}` : "")
+    + (b.started_at ? ` · ${b.started_at}${b.finished_at ? "~" + b.finished_at : ""}` : "");
+  $("batchTblBody").innerHTML = results.map(r =>
+    '<tr><td>' + esc(r.account) + '</td>'
+    + '<td>' + (r.login ? '✅' : '❌') + '</td>'
+    + '<td class="num">' + Number(r.ok || 0) + '</td>'
+    + '<td class="num">' + Number(r.skip || 0) + '</td>'
+    + '<td class="num">' + Number(r.fail || 0) + '</td>'
+    + '<td class="num">' + pairText(r.wish) + '</td>'
+    + '<td class="num">' + pairText(r.win) + '</td>'
+    + '<td class="muted">' + esc(r.error || (r.stopped ? "중단됨" : "")) + '</td></tr>').join("");
+}
+
+/* [▶ 자동로그인 모두 참여] — 저장된 암호 계정을 로그인 → 참여 → 로그아웃 순서로 */
+async function startBatch(){
+  const targets = credIds().filter(id => accounts.some(a => a.account.toLowerCase() === id.toLowerCase()));
+  if(!targets.length){
+    banner($("runBanner"), "이 PC에 암호가 저장된 계정이 없습니다 — [🔑 로그인]에서 비밀번호를 한 번 입력하고 '이 PC에만 암호화 저장'을 체크해 주세요.", "err");
+    return;
+  }
+  if(openLoginModal()) closeLoginModal();
+  const steps = { apply: $("stepApply").checked, wish: $("stepWish").checked, win: $("stepWin").checked };
+  const label = targets.length <= 3 ? targets.join(", ") : targets.slice(0, 3).join(", ") + " 외 " + (targets.length - 3) + "개";
+  if(!confirm(`저장된 암호가 있는 계정 ${targets.length}개(${label})를 차례로\n로그인 → 참여 → 로그아웃합니다.\n\n계정마다 크롬 창이 열립니다. [중단]을 누르면 그 계정의 응모만 마치고 멈춥니다.`)) return;
+  const btn = $("btnBatch");
+  btn.disabled = true;
+  try{
+    const r = await api("/api/batch-start", {
+      steps, mode, limit: limitVal(), sort: $("sort").value,
+      include_unknown: $("unknown").checked, notion_all: $("notionAll").checked,
+      skip_wishlist: !$("wish").checked,
+      delay_min: Number($("delayMin").value || 5), delay_max: Number($("delayMax").value || 7)
+    });
+    if(!r.ok){ banner($("runBanner"), r.error || "일괄 참여를 시작하지 못했습니다.", "err"); return; }
+    banner($("runBanner"), `저장된 암호 계정 ${r.count}개로 일괄 참여를 시작했습니다. 진행은 아래 로그·결과표에 나옵니다.`, "info");
+    logSince = 0; $("log").textContent = "";
+    refreshLog();
+    await refreshStatus();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 /* ── 위시 정리(발표 완료) ───────────────────────── */
@@ -3010,7 +3485,7 @@ $("btnLogout").onclick = async () => {
   $("btnLogout").disabled = true;
   try{
     const r = await api("/api/logout", {});
-    banner($("runBanner"), r.ok ? "로그아웃했습니다. [카카오 로그인 창 열기]로 다시 로그인할 수 있습니다." : (r.error || "로그아웃하지 못했습니다."), r.ok ? "info" : "err");
+    banner($("runBanner"), r.ok ? "로그아웃했습니다. [🔑 로그인]으로 다시 로그인할 수 있습니다." : (r.error || "로그아웃하지 못했습니다."), r.ok ? "info" : "err");
     await refreshStatus();
   } finally {
     $("btnLogout").disabled = false;
@@ -3021,8 +3496,14 @@ $("btnCheckLogin").onclick = async () => {
   banner($("runBanner"), "로그인 상태: " + (r.detail || r.state), r.state === "ok" ? "info" : "err");
   refreshStatus();
 };
-$("btnNotionStats").onclick = toggleNotionStats;
-$("btnAutoLogin").onclick = openAutoModal;
+$("btnNotionStats").onclick = openStats;
+$("btnStatsRefresh").onclick = loadStats;
+$("btnStatsClose").onclick = () => { $("statsModal").style.display = "none"; };
+$("statsModal").addEventListener("click", (e) => {
+  if(e.target === $("statsModal")) $("statsModal").style.display = "none";   /* 어두운 바깥을 누르면 닫기 */
+});
+$("btnBatch").onclick = startBatch;
+$("btnLoginWindow").onclick = openLoginWindow;
 $("btnAutoClose").onclick = closeAutoModal;
 $("btnAutoRun").onclick = runAutoLogin;
 $("autoLoginId").addEventListener("change", updateAutoNote);
@@ -3033,15 +3514,14 @@ $("autoModal").addEventListener("click", (e) => {
   if(e.target === $("autoModal")) closeAutoModal();   /* 어두운 바깥을 누르면 닫기 */
 });
 document.addEventListener("keydown", (ev) => {
-  if(ev.key === "Escape" && autoModalOpen){ try{ ev.preventDefault(); }catch(e){} closeAutoModal(); }
+  if(ev.key !== "Escape") return;
+  if(autoModalOpen){ try{ ev.preventDefault(); }catch(e){} closeAutoModal(); }
+  else if($("statsModal").style.display === "flex"){ try{ ev.preventDefault(); }catch(e){} $("statsModal").style.display = "none"; }
 });
-$("btnDeletePassword").onclick = async () => {
-  if(!confirm("이 PC에 저장된 암호를 지울까요?\n(로그인 세션은 그대로 — 로그아웃하려면 [로그아웃(세션 삭제)])")) return;
-  const r = await api("/api/credentials-delete", {});
-  banner($("runBanner"), r.ok ? (r.detail || "저장된 암호를 지웠습니다.") : (r.error || "지우지 못했습니다."),
-    r.ok ? "info" : "err");
-  await refreshStatus();
-};
+$("credList").addEventListener("click", (e) => {
+  const b = (e.target && e.target.closest) ? e.target.closest("button[data-cred]") : null;
+  if(b) deleteCred(b.dataset.cred);
+});
 $("btnSaveNotion").onclick = async () => {
   const token = $("tokenNew").value.trim();
   const db = $("dbNew").value.trim();
@@ -3114,24 +3594,13 @@ $("column").addEventListener("change", () => { $("previewSummary").style.display
 
 /* ── 계정 메모장 · 완료 알람 이벤트 ─────────────── */
 $("loginId").addEventListener("change", () => lsSet(LOGIN_ID_KEY, $("loginId").value));
-$("btnReloadAccounts").onclick = () => loadAccounts(false);
-$("btnEditAccounts").onclick = async () => {
-  const box = $("accountsEditor");
-  if(box.style.display === "block"){
-    box.style.display = "none";
-    $("btnEditAccounts").textContent = "📝 메모장 편집";
-    return;
-  }
-  await loadAccounts(true);
-  box.style.display = "block";
-  $("btnEditAccounts").textContent = "📝 메모장 접기";
-  $("accountsEditState").textContent = "";
-  $("accountsText").focus();
+$("btnReloadAccounts").onclick = async () => {
+  await loadAccounts(false);
+  renderAcctModal();
+  renderCredList();
 };
-$("btnCloseAccounts").onclick = () => {
-  $("accountsEditor").style.display = "none";
-  $("btnEditAccounts").textContent = "📝 메모장 편집";
-};
+$("tabAcctList").onclick = () => setAcctTab("list");
+$("tabAcctNote").onclick = () => setAcctTab("note");
 $("btnSaveAccounts").onclick = async () => {
   const btn = $("btnSaveAccounts");
   btn.disabled = true;
@@ -3139,13 +3608,15 @@ $("btnSaveAccounts").onclick = async () => {
   try{
     const r = await api("/api/accounts", {text: $("accountsText").value});
     if(!r.ok){
-      banner($("accountsBanner"), r.error || "저장하지 못했습니다.", "err");
+      banner($("acctBanner"), r.error || "저장하지 못했습니다.", "err");
       $("accountsEditState").textContent = "저장 실패";
       return;
     }
     renderAccounts(r);
     $("accountsText").value = r.text || "";
-    banner($("accountsBanner"), `메모장에 저장했습니다 · 아이디 ${r.count}개 (${r.name || "accounts.txt"})`, "info");
+    renderAcctModal();
+    banner($("acctBanner"), `메모장에 저장했습니다 · 아이디 ${r.count}개 (${r.name || "accounts.txt"})`
+      + (r.backup ? ` · 이전 내용은 ${r.backup} 로 백업` : ""), "info");
     $("accountsEditState").textContent = "저장됨 " + (r.saved_at || "");
   } finally {
     btn.disabled = false;
@@ -3187,6 +3658,8 @@ $("btnAlarmPerm").onclick = askAlarmPermission;
 $("notionAllWrap").style.display = "flex";
 syncLimitChips();
 renderAlarm();
+setWinOpen(lsGet(WIN_OPEN_KEY, "0") === "1");     /* 지난번 상태 기억(기본: 접힘) */
+$("winToggle").onclick = () => setWinOpen($("winBody").hidden);
 loadAccounts(true);
 
 refreshStatus();

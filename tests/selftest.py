@@ -1479,9 +1479,10 @@ def test_onestop():
                   "자동 신청 시작", "중단", "설정 변경"):
         check(f"웹 한 화면: '{label}' 있음", label in html, "")
     check("웹 한 화면: 진행 순서 안내", "한 화면에서 끝납니다" in html, "")
-    check("웹 한 화면: 로그인 → 열 → 미리보기 → 신청 순서대로 배치",
+    check("웹 한 화면: 로그인 → 열 → 신청 → 당첨 → 미리보기 순서대로 배치(v3.3)",
           html.index('id="btnLogin"') < html.index('id="column"')
-          < html.index('id="btnPreview"') < html.index('id="btnStart"'), "")
+          < html.index('id="btnStart"') < html.index('id="winToggle"')
+          < html.index('id="btnPreview"'), "")
     check("웹 한 화면: 노션 토큰·DB ID 는 접힘 메뉴에만",
           html.index('id="notionAdmin"') < html.index('id="tokenNew"'), "")
     check("웹 한 화면: 예전 [열 저장] 버튼 없음", "btnSaveColumn" not in html, "")
@@ -2689,7 +2690,7 @@ def test_accounts_alarm():
     check("웹 화면: 저장된 아이디가 없으면 팝업 없이 그냥 연다",
           "if(!items.length) return false" in html, "")
     check("웹 화면: 비밀번호 칸 커서 이동 안내",
-          ("커서를 비밀번호 칸으로" in html) and ("커서는 비밀번호 칸으로 이동" in html), "")
+          ("커서는 비밀번호 칸으로" in html) and ("아이디 칸에 미리 채워지고" in html), "")
     used_ids = set(re.findall(r'\$\("([A-Za-z0-9_-]+)"\)', html))
     defined_ids = set(re.findall(r'id="([A-Za-z0-9_-]+)"', html))
     check("웹 화면: 스크립트가 쓰는 모든 id 가 HTML 에 있다", not (used_ids - defined_ids),
@@ -3878,8 +3879,8 @@ def test_auto_login():
 
     # 8) 화면(HTML) — 버튼·모달·기본 체크 해제
     html = web_ui.PAGE_HTML
-    check("웹 화면: [🔐 자동 로그인]·[로그아웃(세션 삭제)]·[저장된 암호 삭제]",
-          all(f'id="{el}"' in html for el in ("btnAutoLogin", "btnLogout", "btnDeletePassword", "autoModal")))
+    check("웹 화면: 모두 참여·로그아웃·계정 관리·로그인 모달",
+          all(f'id="{el}"' in html for el in ("btnBatch", "btnLogout", "btnManageAccounts", "autoModal")))
     check("웹 화면: 저장 체크박스 기본 해제 · 이 PC에만 암호화 저장 문구",
           '<input type="checkbox" id="autoSave">' in html and "이 PC에만 암호화 저장" in html)
 
@@ -4000,8 +4001,155 @@ def test_notion_stats():
         r = web_ui.notion_stats(refresh=True)
     check("웹 참여율: 계산 결과 전달", r.get("ok") and r.get("target") == 3 and len(r.get("columns") or []) == 2, str(r))
     html = web_ui.PAGE_HTML
-    check("웹 화면: [📊 계정별 참여율] 버튼과 칩 그리드", 'id="btnNotionStats"' in html and 'id="notionStats"' in html
-          and "rate-chip" in html and "📊 계정별 참여율" in html)
+    check("웹 화면: [📊 계정별 참여율] 버튼과 모달",
+          'id="btnNotionStats"' in html and 'id="statsModal"' in html)
+    web_ui.reset_state()
+
+
+def test_v33_ui():
+    import threading
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import web_ui
+
+    print("[v3.3] 일괄 신청 · 참여율 정렬 · 로그인 분기 · 메모장 백업")
+
+    def run_batch(accounts, saved, login_fail=None, stop_on_apply=False):
+        web_ui.reset_state()
+        main.reset_stop()
+        calls = []
+        active = None
+
+        def load(account):
+            calls.append(("load", account))
+            if account.casefold() in saved:
+                return {"login_id": account, "password": "mock-password"}
+            return None
+
+        def login(login_id, password, save):
+            nonlocal active
+            active = login_id
+            calls.append(("login", active))
+            return int(active == login_fail)
+
+        def apply(argv):
+            calls.append(("main", active, "--notion-column" in argv))
+            print("결과 요약: 성공 1건 / 스킵 0건 / 실패·불확실 0건")
+            if stop_on_apply:
+                web_ui.stop_job()
+            return 0
+
+        def logout(quiet):
+            calls.append(("logout", active))
+            return {"ok": True}
+
+        with (TemporaryDirectory() as tmp,
+              patch.object(main, "STATE_FILE", str(Path(tmp) / "state")),
+              patch.object(main, "PROFILE_DIR", str(Path(tmp) / "profile")),
+              patch.object(main, "load_credentials", side_effect=load),
+              patch.object(main, "run_auto_login", side_effect=login),
+              patch.object(web_ui, "check_login", return_value={"state": "ok"}),
+              patch.object(main, "main", side_effect=apply),
+              patch.object(main, "logout", side_effect=logout)):
+            web_ui._run_batch(accounts, {"column": "무시할 열"})
+        main.reset_stop()
+        return calls, web_ui.batch_status()
+
+    calls, status = run_batch(["a", "b", "c"], {"a", "c"})
+    results = status["results"]
+    check("일괄 신청: 저장 암호가 있는 계정만 메모장 순서대로 실행",
+          calls == [("load", "a"), ("login", "a"), ("main", "a", False), ("logout", "a"),
+                    ("load", "b"), ("load", "c"), ("login", "c"), ("main", "c", False), ("logout", "c")],
+          str(calls))
+    check("일괄 신청: 계정별 결과와 신청 합계",
+          [r["login"] for r in results] == [True, False, True]
+          and "저장된 암호" in results[1]["error"]
+          and web_ui.STATE["summary"]["ok"] == 2 and not status["running"])
+    calls, status = run_batch(["a", "b"], {"a", "b"}, login_fail="a")
+    check("일괄 신청: 로그인 실패 후 세션을 정리하고 다음 계정 실행",
+          calls == [("load", "a"), ("login", "a"), ("logout", "a"), ("load", "b"),
+                    ("login", "b"), ("main", "b", False), ("logout", "b")]
+          and status["results"][0]["error"] == "로그인 실패(코드 1)"
+          and status["results"][1]["ok"] == 1, str(calls))
+    calls, status = run_batch(["a", "b"], {"a", "b"}, stop_on_apply=True)
+    check("일괄 신청: 중단 요청 후 현재 계정 로그아웃까지 실행",
+          calls == [("load", "a"), ("login", "a"), ("main", "a", False), ("logout", "a")]
+          and status["stopped"] and status["results"][0]["stopped"], str(calls))
+
+    web_ui.reset_state()
+    release = threading.Event()
+
+    def paused_login(**kwargs):
+        release.wait(timeout=5)
+        return 1
+
+    rows = {"accounts": [{"account": account} for account in ("a", "A", "b", "c")]}
+    with (TemporaryDirectory() as tmp,
+          patch.object(main, "STATE_FILE", str(Path(tmp) / "state")),
+          patch.object(main, "PROFILE_DIR", str(Path(tmp) / "profile")),
+          patch.object(web_ui, "read_accounts", return_value=rows),
+          patch.object(main, "load_credentials",
+                       side_effect=lambda login_id: {"password": "mock-password"} if login_id in ("a", "c") else None),
+          patch.object(main, "run_auto_login", side_effect=paused_login),
+          patch.object(main, "logout", return_value={"ok": True})):
+        first = web_ui.start_batch({})
+        try:
+            second = web_ui.start_batch({})
+        finally:
+            release.set()
+            job = web_ui.STATE["job"]
+            if job:
+                job["thread"].join(timeout=5)
+        check("일괄 시작: 저장된 계정만 중복 없이 선택하고 실행 중 재클릭 거부",
+              first == {"ok": True, "accounts": ["a", "c"], "count": 2} and not second.get("ok"))
+    with patch.object(web_ui, "job_running", return_value=True):
+        check("일괄 시작: 자동 신청 중에는 거부", not web_ui.start_batch({}).get("ok"))
+
+    columns = [{"name": "나", "pct": 100}, {"name": "가", "pct": None},
+               {"name": "다", "pct": 0}, {"name": "라", "pct": 70}]
+    check("참여율 정렬: 오름차순, 미집계는 끝, 원본 유지",
+          [c["name"] for c in web_ui.sort_participation(columns)] == ["다", "라", "나", "가"]
+          and [c["name"] for c in columns] == ["나", "가", "다", "라"])
+    ties = [{"name": name, "pct": pct} for pct in (None, 70) for name in ("나", "가")]
+    check("참여율 정렬: 동률 및 미집계는 이름순",
+          [(c["pct"], c["name"]) for c in web_ui.sort_participation(ties)] ==
+          [(70, "가"), (70, "나"), (None, "가"), (None, "나")])
+
+    with patch.object(main, "load_credentials", return_value={"login_id": "x", "password": "mock-password"}):
+        auto = web_ui.login_branch("x")
+    with patch.object(main, "load_credentials", return_value=None) as load:
+        password = web_ui.login_branch("x")
+        pick = web_ui.login_branch("")
+    branches = (auto, password, pick)
+    check("로그인 분기: auto / password / pick과 저장 여부",
+          [(r["mode"], r["saved"]) for r in branches] == [("auto", True), ("password", False), ("pick", False)]
+          and load.call_count == 1)
+    check("로그인 분기: 응답에 암호 없음",
+          all("password" not in r and "mock-password" not in json.dumps(r) for r in branches))
+
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "accounts.txt"
+        backup = path.with_suffix(".txt.bak")
+        with patch.object(web_ui, "accounts_path", return_value=path):
+            first = web_ui.save_accounts("a\nb")
+            second = web_ui.save_accounts("c")
+            same = web_ui.save_accounts("c")
+            check("메모장 백업: 바뀐 내용만 백업하고 이전 파일 보존",
+                  first.get("backup") is None and second.get("backup") == backup.name
+                  and bool(second.get("backup_at")) and same.get("backup") is None
+                  and backup.is_file() and backup.read_bytes() == b"a\r\nb")
+            third = web_ui.save_accounts("d")
+            check("메모장 백업: 직전 파일 한 부로 교체",
+                  third.get("backup") == backup.name and backup.read_bytes() == b"c")
+            with patch.object(web_ui.shutil, "copyfile", side_effect=PermissionError):
+                result = web_ui.save_accounts("e")
+            check("메모장 백업: 백업 실패 후에도 저장", result["ok"] and path.read_text() == "e")
+
+    for element in ("btnBatch", "statsModal", "winToggle", "acctModal", "accountsText",
+                    "btnSaveAccounts", "tabAcctNote", "loginBranch"):
+        check(f"v3.3 화면: id={element}", f'id="{element}"' in web_ui.PAGE_HTML)
+    check("v3.3 화면: localStorage 키 kt_winners_open", "kt_winners_open" in web_ui.PAGE_HTML)
     web_ui.reset_state()
 
 
@@ -4043,6 +4191,7 @@ if __name__ == "__main__":
     test_wish_diagnostics()
     test_auto_login()
     test_notion_stats()
+    test_v33_ui()
     test_extra_wiring()
     cleanup()
     print()
