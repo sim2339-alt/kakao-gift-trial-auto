@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""카카오 체험단 자동 신청 — 자동 업데이트(v3.2).
+"""카카오 체험단 자동 신청 — 자동 업데이트(v3.3).
 
 두 가지 방식:
  1) 이 폴더가 git 저장소(.git 있음)면  → git pull --ff-only
@@ -28,6 +28,7 @@ BASE = Path(__file__).resolve().parent
 KEEP_TOP = {
     ".git", "__pycache__", ".venv", "venv",
     "accounts.txt",            # 로그인 아이디 메모장
+    "accounts.txt.bak",        # 메모장 저장 전 백업 1부
     "notion_secret.json",      # 노션 토큰·DB ID
     "config.json",             # 사이즈·제외 키워드 등 사용자 설정
     "kakao_state.json",        # 로그인 세션 백업
