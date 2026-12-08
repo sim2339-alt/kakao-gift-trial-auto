@@ -2383,6 +2383,8 @@ async function refreshStatus(){
   $("loginPill").title = (login.detail || "") + (acctText ? " · 계정: " + acctText : "")
     + (login.checked_at ? " · 확인 " + login.checked_at : "");
 
+  /* 저장된 자동 로그인 암호 상태 — 아이디(가림)만 보여 주고 비밀번호는 받지 않는다 */
+
   const n = st.notion || {};
   if(n.state === "saved") setPill($("notionPill"), "ok", "노션 설정 저장됨 · " + (n.column || "열 없음"));
   else if(n.state === "disabled") setPill($("notionPill"), "warn", "노션 기록 꺼짐 · ⚙ 설정 변경에서 켜기");

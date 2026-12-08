@@ -50,7 +50,10 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.1"
+APP_VERSION = "3.2"
+# 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
+# ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
+BUILD_COMMIT_ENV = "KGT_COMMIT"
 BASE = "https://gift.kakao.com"
 LIST_API = BASE + "/a/partner-trial/api/v1/trial-campaigns"
 HISTORY_API = BASE + "/a/partner-trial/api/v1/trial-campaigns/apply"
@@ -205,6 +208,39 @@ DEFAULT_FILTER = {
         "골프", "스포츠", "등산", "헬스",
     ],
 }
+
+
+def git_commit_hash(base_dir: Path | None = None) -> str:
+    """프로그램 폴더의 .git 에서 지금 체크아웃된 커밋의 짧은 해시를 읽는다(없으면 빈 문자열)."""
+    base = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
+    git_dir = base / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if head.startswith("ref:"):
+        ref = head.split(":", 1)[1].strip()
+        try:
+            value = (git_dir / ref).read_text(encoding="utf-8").strip()
+        except OSError:
+            value = ""
+            try:                      # refs 가 packed-refs 에만 있는 경우
+                for line in (git_dir / "packed-refs").read_text(encoding="utf-8").splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1] == ref:
+                        value = parts[0]
+                        break
+            except OSError:
+                pass
+    else:
+        value = head              # detached HEAD — 커밋 해시가 그대로 들어 있다
+    return value[:7] if re.fullmatch(r"[0-9a-fA-F]{7,40}", value or "") else ""
+
+
+def version_text() -> str:
+    """로그 맨 위에 찍는 한 줄 — 예: '[버전] v3.2 (4c9a184)'"""
+    commit = (os.environ.get(BUILD_COMMIT_ENV) or "").strip() or git_commit_hash()
+    return f"[버전] v{APP_VERSION} ({commit or '커밋 확인 불가 · ZIP 배포본'})"
 
 
 def load_filter() -> dict:
@@ -2367,6 +2403,10 @@ WISH_DOM_JS = """() => {
 
 
 _last_wish_error: ContextVar[str] = ContextVar("last_wish_error", default="")
+# 위시 조회 진단 기록 — 이번 실행에서 시도한 API 주소·상태·응답 본문, 대체 경로 결과를 모아 둔다.
+_WISH_DIAG: ContextVar[dict | None] = ContextVar("wish_diag", default=None)
+WISH_DIAG_BODY_CHARS = 200          # 로그·덤프에 남기는 응답 본문 앞부분
+WISH_PAGE_BODY_CHARS = 200          # 위시 화면 본문 앞부분
 
 
 def get_last_wish_error() -> str:
@@ -2378,18 +2418,223 @@ def _wish_exception(exc: Exception) -> str:
     return f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
 
 
+def _diag_begin() -> dict:
+    """이번 위시 조회의 진단 기록을 새로 시작한다."""
+    diag = {"api": [], "dom": [], "notes": []}
+    _WISH_DIAG.set(diag)
+    return diag
+
+
+def _diag_add(kind: str, text):
+    diag = _WISH_DIAG.get()
+    if isinstance(diag, dict):
+        diag.setdefault(kind, []).append(text if isinstance(text, dict) else str(text))
+
+
+def _excerpt(text, limit: int = WISH_DIAG_BODY_CHARS) -> str:
+    """응답 본문 앞부분 — 줄바꿈·연속 공백을 한 줄로 눌러 로그에 넣는다."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
+
+
+def _body_head(resp, limit: int = WISH_DIAG_BODY_CHARS) -> str:
+    """응답 객체에서 본문 앞부분을 읽는다(Playwright text(), 없으면 json()). 실패하면 빈 문자열."""
+    try:
+        text = resp.text()
+    except Exception:
+        try:
+            text = json.dumps(resp.json(), ensure_ascii=False)
+        except Exception:
+            return ""
+    return _excerpt(text, limit)
+
+
+# 위시 화면에서 상태를 읽는 JS — URL·제목·로그인 폼·본문 앞부분(스크린샷 없이 텍스트만).
+WISH_PAGE_FACTS_JS = """() => {
+  const body = (document.body && document.body.innerText) || "";
+  return {
+    url: location.href,
+    title: document.title || "",
+    loginForm: !!document.querySelector('input[type="password"], input[name="loginId"], input#loginId'),
+    body: body.slice(0, %d),
+  };
+}""" % WISH_PAGE_BODY_CHARS
+
+
+# 위시 화면 안에서 같은 API 를 다시 부르는 JS(주소는 호출할 때마다 넣는다).
+WISH_PAGE_FETCH_JS = """async (url) => {
+  try {
+    const r = await fetch(url, {credentials: 'include', headers: {'Accept': 'application/json, text/plain, */*'}});
+    let body = '';
+    try { body = await r.text(); } catch (e) {}
+    return {status: r.status, body: String(body).slice(0, 200000)};
+  } catch (e) {
+    return {error: String((e && e.message) || e)};
+  }
+}"""
+
+
+def _wish_page_facts(page) -> dict:
+    """진단에 쓰는 화면 상태 — 현재 URL·제목·로그인 폼 존재·쿠키 수·본문 앞부분."""
+    facts = {"url": "", "title": "", "login_form": None, "cookies": None,
+             "cookie_text": "", "body": ""}
+    try:
+        facts["url"] = str(getattr(page, "url", "") or "")
+    except Exception:
+        pass
+    try:
+        raw = page.evaluate(WISH_PAGE_FACTS_JS)
+        if isinstance(raw, dict):
+            facts["url"] = str(raw.get("url") or facts["url"])
+            facts["title"] = str(raw.get("title") or "")
+            facts["login_form"] = bool(raw.get("loginForm"))
+            facts["body"] = _excerpt(raw.get("body"), WISH_PAGE_BODY_CHARS)
+    except Exception:
+        pass
+    try:
+        cookies = page.context.cookies()
+        if isinstance(cookies, list):
+            facts["cookies"] = len(cookies)
+            summary = _cookie_summary(cookies)
+            facts["cookie_text"] = ", ".join(f"{d}({n})" for d, n in sorted(summary.items())) or "없음"
+    except Exception:
+        pass
+    return facts
+
+
+def _wish_failure_reason(page, api_errors, dom_error: str = "") -> str:
+    """실패 사유 — 로그인 상태·시도한 API 주소/상태/본문·대체 경로 결과를 한 줄에 모두 담는다."""
+    facts = _wish_page_facts(page)
+    cookies = facts.get("cookies")
+    login = "로그인: " + (f"쿠키 {cookies}개" if isinstance(cookies, int) else "쿠키 확인 불가")
+    login += f" · 현재 URL {facts.get('url') or '알 수 없음'}"
+    api = " / ".join(dict.fromkeys(str(e) for e in (api_errors or []) if str(e).strip()))
+    parts = [login, "API: " + (api or "시도 기록 없음")]
+    if dom_error:
+        parts.append("대체 경로: " + str(dom_error))
+    return " · ".join(parts)
+
+
+def write_wish_diag(page, reason: str, path: Path | None = None) -> Path | None:
+    """실패 진단 덤프를 logs/wish_diag_YYYYMMDD-HHMMSS.txt 로 남긴다(텍스트만, 스크린샷 없음).
+
+    사용자가 이 파일 하나만 보내면 원인을 알 수 있게 URL·제목·로그인 폼·쿠키·API 응답 본문·
+    DOM 결과를 모두 담는다. 쓰기에 실패해도 위시 조회 흐름을 막지 않는다(None).
+    """
+    try:
+        facts = _wish_page_facts(page)
+        diag = _WISH_DIAG.get() or {}
+        stamp = datetime.now()
+        target = Path(path) if path is not None else LOG_DIR / f"wish_diag_{stamp:%Y%m%d-%H%M%S}.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        login_form = facts.get("login_form")
+        lines = [
+            "카카오 체험단 — 위시 목록 진단 덤프",
+            version_text(),
+            f"시각: {stamp:%Y-%m-%d %H:%M:%S}",
+            f"사유: {reason}",
+            "",
+            f"현재 URL: {facts.get('url') or '알 수 없음'}",
+            f"페이지 제목: {facts.get('title') or '알 수 없음'}",
+            "로그인 폼: " + ("있음" if login_form else ("없음" if login_form is False else "확인 불가")),
+            f"쿠키: {facts.get('cookie_text') or '확인 불가'}",
+            f"페이지 본문 앞 {WISH_PAGE_BODY_CHARS}자: {facts.get('body') or '(없음)'}",
+            "",
+            "API 시도:",
+        ]
+        attempts = diag.get("api") or []
+        for number, attempt in enumerate(attempts, 1):
+            status = attempt.get("status")
+            line = f"  {number}) {attempt.get('url') or '(주소 없음)'} → HTTP {status if status is not None else '없음'}"
+            if attempt.get("note"):
+                line += f" · {attempt['note']}"
+            lines.append(line)
+        if not attempts:
+            lines.append("  (기록 없음)")
+        lines.append("")
+        dom = diag.get("dom") or []
+        lines.append("대체 경로(위시 화면/DOM):" if dom else "대체 경로: (시도 기록 없음)")
+        lines.extend(f"  - {item}" for item in dom)
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return target
+    except Exception:
+        return None
+
+
+def _wish_list_in_page(page, max_pages: int = WISH_LIST_MAX_PAGES) -> tuple:
+    """위시 화면 안에서 같은 API 를 fetch 로 다시 부른다(쿠키가 그대로 붙는다).
+
+    반환: (상품 목록 | None, 안내문). 401 이면 LoginRequired.
+    """
+    items, seen, cursor = [], set(), None
+    limit = max(1, int(max_pages or 1))
+    for number in range(1, limit + 1):
+        if number == 1:
+            url = f"{WISH_LIST_API}?size={WISH_LIST_PAGE_SIZE}"
+        else:
+            url = f"{WISH_LIST_API}?nextKey={urllib.parse.quote(cursor, safe='')}"
+        try:
+            raw = page.evaluate(WISH_PAGE_FETCH_JS, url)
+        except Exception as exc:
+            return None, f"페이지 안 fetch 실패 ({_wish_exception(exc)})"
+        if not isinstance(raw, dict):
+            return None, "페이지 안 fetch 응답 형식이 아닙니다"
+        if raw.get("error"):
+            return None, f"페이지 안 fetch 오류 ({_excerpt(raw.get('error'), 120)})"
+        status = raw.get("status")
+        body = str(raw.get("body") or "")
+        if status == 401:
+            raise LoginRequired(f"위시 화면 안 fetch ({url}) HTTP 401")
+        if status != 200:
+            return None, f"페이지 안 fetch HTTP {status} · 본문: {_excerpt(body) or '(없음)'}"
+        try:
+            data = json.loads(body)
+        except Exception as exc:
+            return None, (f"페이지 안 fetch 본문 JSON 읽기 실패 ({_wish_exception(exc)}) "
+                          f"· 본문: {_excerpt(body) or '(없음)'}")
+        batch, next_cursor, last = parse_wish_page(data)
+        if not isinstance(data, dict) or (not batch and not last):
+            return None, f"페이지 안 fetch 응답에 위시 목록이 없습니다 · 본문: {_excerpt(body) or '(없음)'}"
+        for item in batch:
+            if item["productId"] in seen:
+                continue
+            seen.add(item["productId"])
+            items.append(item)
+        if last or not next_cursor:
+            return items, f"페이지 안 fetch 성공 ({number}페이지 · 상품 {len(items)}개)"
+        if next_cursor == cursor:
+            return None, f"페이지 안 fetch nextKey 반복 ({next_cursor})"
+        cursor = next_cursor
+    return None, f"페이지 안 fetch 페이지 상한({limit}) 초과"
+
+
 def wish_list_from_dom(page, scrolls: int = 4) -> list | None:
-    """위시 화면(/giftbox/wish)의 DOM 에서 상품 링크를 읽는다(API 폴백). 못 읽으면 None."""
+    """API 가 막혔을 때의 대체 경로 — 위시 화면을 열고 ① 화면 안 fetch ② DOM 순서로 읽는다.
+
+    못 읽으면 None. 시도한 단계와 결과는 사유 문자열과 진단 덤프에 남는다.
+    """
     def fail(reason):
         current_url = getattr(page, "url", "") or WISH_LIST_REFERER
         prior = get_last_wish_error()
-        _last_wish_error.set(f"{prior + ' / ' if prior else ''}DOM 폴백 ({current_url}): {reason}")
+        message = f"DOM 폴백 ({current_url}): {reason or '사유 없음'}"
+        _last_wish_error.set(f"{prior + ' / ' if prior else ''}{message}")
+        _diag_add("dom", message)
 
     try:
         page.goto(WISH_LIST_REFERER, wait_until="domcontentloaded", timeout=30000)
     except Exception as exc:
         fail(f"페이지 이동 실패 ({_wish_exception(exc)})")
         return None
+    # ① 위시 화면 안에서 같은 API 재요청 — 화면이 쓰는 쿠키·헤더 그대로다.
+    try:
+        page_items, note = _wish_list_in_page(page)
+    except LoginRequired as exc:
+        fail(f"페이지 안 fetch 로그인 만료 ({exc})")
+        raise
+    except Exception as exc:
+        page_items, note = None, f"페이지 안 fetch 실패 ({_wish_exception(exc)})"
+    _diag_add("dom", f"페이지 안 fetch: {note}")
+    if page_items is not None:
+        return page_items
     notes = []
     try:
         page.wait_for_selector(
@@ -2414,11 +2659,14 @@ def wish_list_from_dom(page, scrolls: int = 4) -> list | None:
         fail(" / ".join([*notes, "상품 링크나 빈 위시 안내를 확인하지 못했습니다"]))
         return None
     items = [_wish_product(row) for row in raw if isinstance(row, dict)]
-    return [it for it in items if it]
+    items = [it for it in items if it]
+    _diag_add("dom", f"DOM: 상품 링크 {len(raw)}개 → 상품 {len(items)}개"
+              + (f" · {', '.join(notes)}" if notes else ""))
+    return items
 
 
 def _request_wish_page(page, url: str) -> tuple:
-    """반환: (목록 응답, HTTP 상태, 오류 설명, 재시도 가능 여부, 목록 형식 오류 여부)."""
+    """반환: (목록 응답, HTTP 상태, 오류 설명, 재시도 가능 여부, 목록 형식 오류 여부, 응답 본문 앞부분)."""
     try:
         resp = _session_get(page, url, WISH_LIST_REFERER)
     except Exception as exc:
@@ -2427,14 +2675,19 @@ def _request_wish_page(page, url: str) -> tuple:
             r"timeout|timed out|ECONN|EAI_AGAIN|ETIMEDOUT|EPIPE|socket hang up|network error|ERR_(?:NETWORK|CONNECTION|TIMED_OUT)",
             detail, re.IGNORECASE,
         ))
-        return None, None, detail, transient, False
+        _diag_add("api", {"url": url, "status": None, "note": detail})
+        return None, None, detail, transient, False, ""
     status = resp.status
+    body_head = _body_head(resp)
     if status == 401:
+        _diag_add("api", {"url": url, "status": status, "note": f"로그인 필요 · 본문: {body_head or '(없음)'}"})
         raise LoginRequired()
     try:
         data = resp.json()
     except Exception as exc:
-        return None, status, f"JSON 읽기 실패 ({_wish_exception(exc)})", 500 <= status < 600, False
+        note = f"JSON 읽기 실패 ({_wish_exception(exc)})"
+        _diag_add("api", {"url": url, "status": status, "note": f"{note} · 본문: {body_head or '(없음)'}"})
+        return None, status, f"{note} · 본문: {body_head or '(없음)'}", 500 <= status < 600, False, body_head
 
     body = data if isinstance(data, dict) else {}
     error = body.get("error")
@@ -2442,20 +2695,39 @@ def _request_wish_page(page, url: str) -> tuple:
     if code is None:
         code = body.get("errorCode")
     if status != 200:
-        return None, status, f"errorCode={code}" if code is not None else "", 500 <= status < 600, False
+        _diag_add("api", {"url": url, "status": status,
+                         "note": (f"errorCode={code}" if code is not None else "") + f" · 본문: {body_head or '(없음)'}"})
+        return None, status, f"errorCode={code}" if code is not None else "", 500 <= status < 600, False, body_head
     nested = body.get("wishList")
     contents = nested.get("contents") if isinstance(nested, dict) else None
     if isinstance(contents, list) or (contents is None and isinstance(body.get("contents"), list)):
-        return data, status, "", False, False
+        _diag_add("api", {"url": url, "status": status,
+                         "note": f"정상 · 상품 {len(contents if isinstance(contents, list) else body.get('contents') or [])}개"})
+        return data, status, "", False, False, body_head
     reason = "wishList/contents 목록 형식 오류"
     if code is not None:
         reason += f" (errorCode={code})"
-    return None, status, reason, False, True
+    _diag_add("api", {"url": url, "status": status, "note": f"{reason} · 본문: {body_head or '(없음)'}"})
+    return None, status, reason, False, True, body_head
+
+
+def _wish_fail_and_dump(page, api_errors, dom_error: str = "") -> None:
+    """실패 사유를 (비지 않게) 정하고 진단 덤프를 남긴다 — 사유 문자열은 호출부가 읽는다."""
+    reason = _wish_failure_reason(page, api_errors, dom_error)
+    path = write_wish_diag(page, reason)
+    if path is not None:
+        reason += f" · 진단 파일: {path}"
+    _last_wish_error.set(reason or "원인을 확인하지 못했습니다(사유 없음)")
 
 
 def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
-    """위시 전체를 읽는다. 첫 페이지 실패 시 DOM 폴백, 중간 실패 시 None, 401 시 LoginRequired."""
+    """위시 전체를 읽는다. 첫 페이지 실패 시 대체 경로(fetch·DOM), 중간 실패 시 None, 401 시 LoginRequired.
+
+    어떤 실패 경로에서도 사유가 비지 않는다 — 로그인 상태·API 주소/HTTP 상태/응답 본문·대체 경로 결과를
+    모두 담고, logs/wish_diag_*.txt 에 같은 내용의 텍스트 덤프를 남긴다.
+    """
     _last_wish_error.set("")
+    _diag_begin()
     items, seen_products, seen_cursors = [], set(), set()
     cursor = None
     limit = max(1, int(max_pages or 1))
@@ -2470,16 +2742,16 @@ def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
         while True:
             location = f"API {number}페이지 {url}"
             try:
-                data, status, detail, transient, invalid_body = _request_wish_page(page, url)
+                data, status, detail, transient, invalid_body, _body = _request_wish_page(page, url)
             except LoginRequired as exc:
-                reason = f"{location} (HTTP 401)"
-                _last_wish_error.set(reason)
-                raise LoginRequired(reason) from exc
+                _wish_fail_and_dump(page, [f"{location} (HTTP 401)"])
+                raise LoginRequired(get_last_wish_error() or f"{location} (HTTP 401)") from exc
             if status is not None:
                 location += f" (HTTP {status})"
             if data is not None:
                 break
-            errors.append(f"{location}: {detail}" if detail else location)
+            entry = f"{location}: {detail}" if detail else location
+            errors.append(entry)
             if transient and retries < 2:
                 retries += 1
                 time.sleep(0.2 * retries)
@@ -2487,12 +2759,19 @@ def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
             if with_size and (status == 400 or invalid_body):
                 url, with_size = WISH_LIST_API, False
                 continue
-            _last_wish_error.set(" / ".join(dict.fromkeys(errors)))
             if number == 1:
-                result = wish_list_from_dom(page)
+                _last_wish_error.set(" / ".join(dict.fromkeys(errors)))
+                try:
+                    result = wish_list_from_dom(page)
+                except LoginRequired as exc:
+                    _wish_fail_and_dump(page, errors, get_last_wish_error())
+                    raise LoginRequired(get_last_wish_error() or str(exc)) from exc
                 if result is not None:
                     _last_wish_error.set("")
-                return result
+                    return result
+                _wish_fail_and_dump(page, errors, get_last_wish_error())
+                return None
+            _wish_fail_and_dump(page, errors)
             return None
 
         batch, cursor, last = parse_wish_page(data)
@@ -2504,11 +2783,11 @@ def fetch_wish_list(page, max_pages: int = WISH_LIST_MAX_PAGES) -> list | None:
         if last or not cursor:
             return items
         if cursor in seen_cursors:
-            _last_wish_error.set(f"{location}: nextKey 반복 ({cursor})")
+            _wish_fail_and_dump(page, [f"{location}: nextKey 반복 ({cursor})"])
             return None
         seen_cursors.add(cursor)
 
-    _last_wish_error.set(f"{location}: nextKey가 남아 페이지 상한({limit}) 초과")
+    _wish_fail_and_dump(page, [f"{location}: nextKey가 남아 페이지 상한({limit}) 초과"])
     return None
 
 
@@ -2946,9 +3225,11 @@ def run_wish_cleanup_step(page, args, *, summaries: list[str] | None = None) -> 
             return {"ok": True, "deleted": 0, "failed": 0, "skipped": 0}
         items = fetch_wish_list(page)
         if items is None:
-            reason = get_last_wish_error()
-            message = "[위시] 위시 목록을 읽지 못했습니다. 지우지 않고 멈췄습니다."
-            print(f"{message} ({reason})" if reason else message)
+            reason = get_last_wish_error() or "원인을 확인하지 못했습니다(사유 없음)"
+            print("[위시] 위시 목록을 읽지 못했습니다. 지우지 않고 멈췄습니다.")
+            print(f"  사유: {reason}")
+            if "진단 파일:" in reason:
+                print("  → 위 진단 파일(logs/wish_diag_*.txt) 하나만 보내 주시면 원인을 확인할 수 있습니다.")
             return {"ok": False, "deleted": 0, "failed": 0, "skipped": 0}
         live = getattr(args, "live_items", None)
         if live is None:
@@ -3427,6 +3708,7 @@ def main(argv=None) -> int:
                     help="노션 기록을 끄고 CSV 만 저장")
     args = ap.parse_args(argv)
     reset_stop()      # 새 실행 — 이전 중단 요청을 지운다
+    print(version_text())    # 실행 로그 맨 위: 구버전으로 도는지 바로 알 수 있게
 
     if not args.steps:
         print("[중단] 실행할 단계가 없습니다. 체크박스를 하나 이상 선택해 주세요.")

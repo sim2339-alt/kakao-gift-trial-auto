@@ -981,6 +981,8 @@ def test_main_modes():
 def cleanup():
     for path in (ROOT / "logs").glob("fail_*.html"):
         path.unlink(missing_ok=True)
+    for path in (ROOT / "logs").glob("wish_diag_*.txt"):
+        path.unlink(missing_ok=True)
 
 
 # --------------------------------------------- 6부: 웹 조종판(web_ui) 검증
@@ -3488,9 +3490,9 @@ def test_step_checkboxes():
     in_git = (ROOT / ".git").exists() and shutil.which("git") is not None
     banner = "echo  카카오 체험단 자동 신청".encode("utf-8")
     expected = subprocess.check_output(["git", "show", "HEAD:run.bat"], cwd=ROOT) if in_git else batch
-    expected = expected.replace(banner + b"\r\n", banner + b"  v3.1\r\n")
-    check("run.bat: v3.1 표시만 변경하고 CRLF 유지",
-          crlf_only and banner + b"  v3.1\r\n" in batch and batch == expected)
+    expected = expected.replace(banner + b"\r\n", banner + b"  v3.2\r\n")
+    check("run.bat: v3.2 표시만 변경하고 CRLF 유지",
+          crlf_only and banner + b"  v3.2\r\n" in batch and batch == expected)
 
 
 # --------------------- 17부: 계정별 당첨 기록
@@ -3583,7 +3585,149 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.1", main.APP_VERSION == web_ui.APP_VERSION == "3.1")
+    check("버전: main.py와 web_ui.py 모두 3.2", main.APP_VERSION == web_ui.APP_VERSION == "3.2")
+
+
+
+# --------------------- 18부: 위시 조회 진단 (사유·덤프)
+class _RawResponse:
+    """본문 텍스트까지 있는 응답 모사(진단 덤프의 '본문 앞부분' 확인용)."""
+
+    def __init__(self, status, text):
+        self.status = status
+        self._text = text
+
+    def text(self):
+        return self._text
+
+    def json(self):
+        raise ValueError("not json")
+
+
+class _DiagPage:
+    """위시 조회 실패 경로 확인용 page 모사 — 필요한 메서드만 둔다."""
+
+    def __init__(self, api, url="https://gift.kakao.com/giftbox/wish", title="위시",
+                 evaluate=None, goto_error=None):
+        self.context = type("Ctx", (), {"request": api})()
+        self.url = url
+        self._title = title
+        self._evaluate = evaluate
+        self._goto_error = goto_error
+        self.goto_urls = []
+        self.forced = []
+        self.mouse = type("Mouse", (), {"wheel": lambda self_, x, y: None})()
+
+    def goto(self, url, wait_until=None, timeout=None):
+        if self._goto_error:
+            raise self._goto_error
+        self.goto_urls.append(url)
+        self.url = url
+
+    def title(self):
+        return self._title
+
+    def wait_for_selector(self, selector, timeout):
+        raise TimeoutError("render wait")
+
+    def wait_for_timeout(self, ms):
+        return None
+
+    def evaluate(self, js, *args):
+        if callable(self._evaluate):
+            return self._evaluate(js, *args)
+        return self._evaluate
+
+
+def _wish_fails(reason):
+    return bool(reason and reason.strip())
+
+
+def test_wish_diagnostics():
+    print("[18/21] 위시 조회 진단 — 실패 사유가 비지 않고 덤프를 남긴다")
+    dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
+    before = {p.name for p in dumps}
+
+    check("버전 줄: v3.2 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.2 \(.+\)$", main.version_text())),
+          main.version_text())
+
+    # 1) 연결 오류 — 사유에 시도 주소·로그인 상태·현재 URL 이 남는다
+    class _Down:
+        def get(self, url, headers=None, timeout=None):
+            raise ConnectionError("네트워크 끊김")
+    page = _DiagPage(_Down(), evaluate=None)
+    items = main.fetch_wish_list(page)
+    reason = main.get_last_wish_error()
+    check("진단: 연결 오류도 사유가 빈다면 실패", items is None and _wish_fails(reason), reason)
+    check("진단: 연결 오류 사유에 API 주소·상태·로그인·URL",
+          all(part in reason for part in ("API 1페이지", "?size=50", "ConnectionError", "로그인:", "현재 URL")), reason)
+
+    # 2) 본문이 JSON 이 아님 — 본문 앞부분까지 사유에 남는다
+    class _NotJson:
+        def get(self, url, headers=None, timeout=None):
+            return _RawResponse(502, "<html>Bad gateway upstream</html>")
+    page = _DiagPage(_NotJson(), evaluate=None)
+    items = main.fetch_wish_list(page)
+    reason = main.get_last_wish_error()
+    check("진단: 본문이 JSON 이 아니어도 사유·본문 기록",
+          items is None and all(part in reason for part in ("JSON 읽기 실패", "HTTP 502", "Bad gateway")), reason)
+
+    # 3) 200 인데 목록 형식이 아님 → 재요청 후 실패, 사유 비지 않음
+    class _Shape:
+        def get(self, url, headers=None, timeout=None):
+            return FakeApiResponse(200, {"unexpected": "shape"})
+    page = _DiagPage(_Shape(), evaluate=None)
+    items = main.fetch_wish_list(page)
+    reason = main.get_last_wish_error()
+    check("진단: 목록 형식 오류 사유",
+          items is None and "목록 형식 오류" in reason and "대체 경로" in reason, reason)
+
+    # 4) 위시 화면 이동 실패
+    class _Broken:
+        def get(self, url, headers=None, timeout=None):
+            return FakeApiResponse(404, {})
+    page = _DiagPage(_Broken(), evaluate=None, goto_error=RuntimeError("navigation failed"))
+    items = main.fetch_wish_list(page)
+    reason = main.get_last_wish_error()
+    check("진단: 위시 화면 이동 실패도 사유 기록",
+          items is None and "페이지 이동 실패" in reason and "navigation failed" in reason, reason)
+
+    # 5) 화면 안 fetch 로 성공하는 대체 경로
+    payload = {"wishList": {"contents": [{"product": {"id": 77, "name": "화면 fetch 상품"}}], "last": True}}
+
+    def in_page_fetch(js, *args):
+        if "fetch(" in js:
+            return {"status": 200, "body": json.dumps(payload, ensure_ascii=False)}
+        return None
+    page = _DiagPage(_Broken(), evaluate=in_page_fetch)
+    items = main.fetch_wish_list(page)
+    check("진단: API 실패 시 위시 화면 안 fetch 로 복구",
+          bool(items) and items[0]["productId"] == 77 and main.get_last_wish_error() == "", str(items))
+
+    # 6) 화면 안 fetch 401 → LoginRequired (사유 포함)
+    def in_page_401(js, *args):
+        if "fetch(" in js:
+            return {"status": 401, "body": "{}"}
+        return None
+    page = _DiagPage(_Broken(), evaluate=in_page_401)
+    raised = False
+    try:
+        main.fetch_wish_list(page)
+    except main.LoginRequired as exc:
+        raised = "401" in str(exc)
+    check("진단: 화면 안 fetch 401 은 LoginRequired(사유 포함)", raised)
+
+    # 7) 덤프 파일 — URL·제목·로그인 폼·API 시도·대체 경로가 텍스트로 남는다
+    new_dumps = [p for p in (ROOT / "logs").glob("wish_diag_*.txt") if p.name not in before]
+    check("진단 덤프: 실패 시 logs/wish_diag_*.txt 생성", bool(new_dumps), str(new_dumps))
+    if new_dumps:
+        text = new_dumps[-1].read_text(encoding="utf-8")
+        check("진단 덤프: 버전·URL·제목·로그인 폼·API 시도·대체 경로 포함",
+              all(part in text for part in ("[버전] v3.2", "현재 URL:", "페이지 제목:", "로그인 폼:",
+                                           "API 시도:", "대체 경로")), text[:400])
+        check("진단 덤프: 스크린샷 대신 텍스트 파일(.txt)", new_dumps[-1].suffix == ".txt")
+    for path in new_dumps:
+        path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
@@ -3604,6 +3748,7 @@ if __name__ == "__main__":
     test_account_crud()
     test_step_checkboxes()
     test_winners_overview()
+    test_wish_diagnostics()
     cleanup()
     print()
     if FAILS:
