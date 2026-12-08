@@ -24,3 +24,6 @@ notion_secret.json
 # 로그인 아이디 메모장(개인 이메일·전화번호) — 절대 커밋 금지
 # 예시는 accounts.example.txt 를 보세요.
 accounts.txt
+
+# 자동 로그인 비밀번호(DPAPI 암호문 · 이 PC 전용) — 절대 커밋 금지
+credentials.dat

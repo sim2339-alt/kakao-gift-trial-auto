@@ -2025,10 +2025,10 @@ def _fill_login_id(page, login_id: str, wait_seconds: float = LOGIN_ID_FILL_WAIT
                 print(f"[로그인] 저장된 아이디를 미리 채웠습니다: {login_id}")
                 if _focus_login_password(page, focus_wait_seconds):
                     print("         커서를 비밀번호 칸으로 옮겼습니다 — 마우스 없이 비밀번호만 치고 Enter "
-                          "(비밀번호는 저장하지 않습니다).")
+                          "(비밀번호는 화면·로그에 남지 않습니다).")
                 else:
                     print("         [안내] 비밀번호 칸에 커서를 두지 못했습니다 — 창에서 비밀번호 칸을 한 번 누른 뒤 "
-                          "비밀번호를 입력해 주세요(비밀번호는 저장하지 않습니다).")
+                          "비밀번호를 입력해 주세요(비밀번호는 화면·로그에 남지 않습니다).")
                 return True
             except Exception:
                 continue          # 다음 셀렉터로 넘어간다(화면 개편·일시 렌더링 실패 대비)
@@ -2040,6 +2040,405 @@ def _fill_login_id(page, login_id: str, wait_seconds: float = LOGIN_ID_FILL_WAIT
             time.sleep(0.4)
     print("[안내] 아이디 입력칸을 자동으로 찾지 못했습니다. 화면에서 직접 입력해 주세요.")
     return False
+
+
+# ---- 자동 로그인 — 비밀번호는 이 PC에만(DPAPI 암호화) -------------------------
+#   · 저장 파일은 프로그램 폴더의 credentials.dat 하나뿐이다. 저장소·깃허브·클라우드로 보내지 않는다.
+#   · 저장 내용은 Windows DPAPI(CryptProtectData, 현재 사용자 계정 스코프)로 암호화한 바이트만이다.
+#     DPAPI 를 쓸 수 없는 환경(리눅스·맥 등)에서는 저장하지 않고 매번 입력받는다(평문 대체 없음).
+CREDENTIALS_FILE = "credentials.dat"
+CREDENTIALS_MAGIC = b"KGT1"          # 형식 식별자(비밀번호 아님). 그 뒤가 DPAPI 암호문이다.
+CRYPTPROTECT_UI_FORBIDDEN = 0x1
+AUTO_LOGIN_WAIT_SECONDS = 90
+AUTO_LOGIN_POLL_SECONDS = 2
+# 로그인이 막혔을 때(캡차·2단계 인증·다른 기기 확인) 화면에 나오는 문구 — 우회하지 않고 멈춘다.
+LOGIN_BLOCK_MARKERS = (
+    "자동입력 방지", "보안 문자", "보안문자", "captcha", "Captcha",
+    "2단계 인증", "2단계인증", "추가 인증", "추가인증", "인증 코드", "인증번호 입력",
+    "다른 기기에서 로그인", "다른 기기", "기기 확인",
+)
+LOGIN_ERROR_MARKERS = (
+    "올바르지 않습니다", "일치하지 않습니다", "계정 또는 비밀번호를 확인",
+)
+
+
+def _dpapi_blob(data: bytes):
+    """ctypes DATA_BLOB — DPAPI 입출력 구조체."""
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    buffer = ctypes.create_string_buffer(data, len(data) or 1)
+    return DATA_BLOB(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+
+
+def dpapi_available() -> bool:
+    """이 PC에서 DPAPI 암호화를 쓸 수 있는지(윈도우)."""
+    return os.name == "nt"
+
+
+def dpapi_protect(data: bytes) -> bytes:
+    """DPAPI 로 암호화(현재 윈도우 사용자 계정 스코프). 실패하면 예외."""
+    import ctypes
+    source = _dpapi_blob(data)
+    target = _dpapi_blob(b"")
+    ok = ctypes.windll.crypt32.CryptProtectData(       # type: ignore[attr-defined]
+        ctypes.byref(source), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(target))
+    if not ok:
+        raise OSError("DPAPI 암호화에 실패했습니다")
+    try:
+        return ctypes.string_at(target.pbData, target.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(target.pbData)   # type: ignore[attr-defined]
+
+
+def dpapi_unprotect(data: bytes) -> bytes:
+    """DPAPI 암호문을 푼다(이 PC·이 윈도우 계정에서만 가능). 실패하면 예외."""
+    import ctypes
+    source = _dpapi_blob(data)
+    target = _dpapi_blob(b"")
+    ok = ctypes.windll.crypt32.CryptUnprotectData(     # type: ignore[attr-defined]
+        ctypes.byref(source), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(target))
+    if not ok:
+        raise OSError("DPAPI 복호화에 실패했습니다")
+    try:
+        return ctypes.string_at(target.pbData, target.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(target.pbData)   # type: ignore[attr-defined]
+
+
+def credentials_path(path=None) -> Path:
+    return Path(path) if path is not None else Path(CREDENTIALS_FILE)
+
+
+def save_credentials(login_id: str, password: str, path=None) -> dict:
+    """아이디·비밀번호를 이 PC에만 저장한다 → {"ok", "path"|"error"}.
+
+    DPAPI 로 암호화한 바이트만 기록한다. 암호화를 쓸 수 없으면 **저장하지 않는다**
+    (저장 실패를 평문으로 대신하지 않는다). 비밀번호는 로그·반환값에 남기지 않는다.
+    """
+    login_id = str(login_id or "").strip()
+    if not login_id or not password:
+        return {"ok": False, "error": "아이디와 비밀번호가 있어야 저장할 수 있습니다."}
+    if not dpapi_available():
+        return {"ok": False, "error": "이 PC(Windows)에서만 암호를 저장할 수 있습니다 — 저장하지 않고 매번 입력받습니다."}
+    payload = json.dumps({"login_id": login_id, "password": password}, ensure_ascii=False).encode("utf-8")
+    try:
+        blob = dpapi_protect(payload)
+        target = credentials_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(CREDENTIALS_MAGIC + blob)
+    except Exception as exc:
+        return {"ok": False, "error": f"암호를 저장하지 못했습니다({type(exc).__name__}) — 다음 실행에서 다시 입력해 주세요."}
+    return {"ok": True, "path": str(target)}
+
+
+def load_credentials(login_id: str | None = None, password: bool = True, path=None) -> dict | None:
+    """저장된 자격을 읽는다 → {"login_id", "password"?} 또는 None.
+
+    login_id 를 주면 그 아이디의 저장값만 돌려준다(다른 계정 자동 로그인 방지).
+    password=False 면 아이디만 읽는다(화면에 '저장됨'을 표시할 때).
+    """
+    target = credentials_path(path)
+    try:
+        raw = target.read_bytes()
+    except OSError:
+        return None
+    if not raw.startswith(CREDENTIALS_MAGIC):
+        return None
+    if not dpapi_available():
+        return None
+    try:
+        data = json.loads(dpapi_unprotect(raw[len(CREDENTIALS_MAGIC):]).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    saved_id = str(data.get("login_id") or "").strip()
+    saved_pw = str(data.get("password") or "")
+    if not saved_id or not saved_pw:
+        return None
+    if login_id and saved_id.lower() != str(login_id).strip().lower():
+        return None
+    return {"login_id": saved_id, "password": saved_pw} if password else {"login_id": saved_id}
+
+
+def credentials_state(path=None) -> dict:
+    """화면 표시용 상태 — 저장 여부와 아이디(가림)만. 비밀번호는 절대 돌려주지 않는다."""
+    path = credentials_path(path)
+    saved = load_credentials(password=False, path=path)
+    if not saved:
+        return {"saved": False, "login_id": None, "masked": None, "file": path.name}
+    login_id = saved["login_id"]
+    return {"saved": True, "login_id": login_id, "masked": _mask_login_id(login_id),
+            "file": path.name, "dpapi": dpapi_available()}
+
+
+def delete_credentials(path=None) -> dict:
+    """저장된 암호 파일을 지운다(로그인 세션은 그대로 둔다)."""
+    target = credentials_path(path)
+    if not target.exists():
+        return {"ok": True, "removed": False, "detail": "저장된 암호가 없습니다."}
+    try:
+        target.unlink()
+    except OSError as exc:
+        return {"ok": False, "removed": False, "error": f"저장된 암호를 지우지 못했습니다({type(exc).__name__})."}
+    return {"ok": True, "removed": True, "detail": "이 PC에 저장된 암호를 지웠습니다."}
+
+
+def _mask_login_id(login_id: str) -> str:
+    """아이디 가림 — 앞 3자와 끝 2자만 남긴다(예: abc***@kakao.com → abc***om)."""
+    text = str(login_id or "")
+    if len(text) <= 4:
+        return "●" * len(text)
+    return f"{text[:3]}{'●' * min(4, len(text) - 5)}{text[-2:]}"
+
+
+def mask_password(value: str | None = None) -> str:
+    """로그·화면에 쓰는 비밀번호 마스크(값 자체는 쓰지 않는다)."""
+    return "●●●●" if value is None or str(value) else "(없음)"
+
+
+def accounts_login_ids(path: str | Path | None = None) -> list[str]:
+    """계정 메모장(accounts.txt)의 아이디 목록 — 주석·빈 줄 무시, 중복 제거."""
+    target = Path(path) if path is not None else Path("accounts.txt")
+    try:
+        text = target.read_text(encoding="utf-8-sig")
+    except OSError:
+        return []
+    out, seen = [], set()
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        account = line.split("|", 1)[1].strip() if "|" in line else line
+        if not account or account.lower() in seen:
+            continue
+        seen.add(account.lower())
+        out.append(account)
+    return out
+
+
+def _body_text(page, limit: int = 4000) -> str:
+    """화면 본문 텍스트(로그인 확인·차단 화면 감지용). 실패하면 빈 문자열."""
+    for getter in (lambda: page.inner_text("body", timeout=2500),
+                   lambda: page.evaluate("() => (document.body && document.body.innerText) || ''")):
+        try:
+            text = getter()
+            if isinstance(text, str) and text.strip():
+                return text[:limit]
+        except Exception:
+            continue
+    return ""
+
+
+def login_blocked_reason(text: str) -> str | None:
+    """캡차·2단계 인증·다른 기기 확인 문구가 보이면 그 사유(자동 우회 금지)."""
+    lowered = str(text or "")
+    for marker in LOGIN_BLOCK_MARKERS:
+        if marker.lower() in lowered.lower():
+            if marker in ("자동입력 방지", "보안 문자", "보안문자", "captcha", "Captcha"):
+                return "자동입력 방지(캡차) 화면이 떴습니다"
+            if marker in ("2단계 인증", "2단계인증", "추가 인증", "추가인증", "인증 코드", "인증번호 입력"):
+                return "2단계 인증 화면이 떴습니다"
+            if marker in ("다른 기기에서 로그인", "다른 기기", "기기 확인"):
+                return "다른 기기 로그인 확인 화면이 떴습니다"
+            return "추가 확인 화면이 떴습니다"
+    return None
+
+
+def login_error_reason(text: str) -> str | None:
+    """아이디·비밀번호가 틀렸다는 안내 문구를 찾아 사유로 돌려준다."""
+    for marker in LOGIN_ERROR_MARKERS:
+        if marker in str(text or ""):
+            return f"아이디 또는 비밀번호가 맞지 않습니다(화면: '{marker}')"
+    return None
+
+
+def _fill_login_password(page, password: str) -> bool:
+    """로그인 창의 비밀번호 칸을 채운다(값은 로그에 남기지 않는다)."""
+    if not password:
+        return False
+    for sel in LOGIN_PASSWORD_SELECTORS:
+        try:
+            loc = page.locator(sel).first
+            if not _visible(loc):
+                continue
+            loc.fill(password, timeout=4000)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _submit_login(page) -> str | None:
+    """비밀번호 칸에서 Enter → 실패하면 [로그인] 버튼 클릭. 성공한 방법을 돌려준다."""
+    for sel in LOGIN_PASSWORD_SELECTORS:
+        try:
+            loc = page.locator(sel).first
+            if not _visible(loc):
+                continue
+            loc.press("Enter", timeout=4000)
+            return "Enter"
+        except Exception:
+            continue
+    clicked = _click_first(page, [r"^로그인$", r"로그인", r"^Login$", r"확인"])
+    return f"버튼:{clicked}" if clicked else None
+
+
+def _login_attempt(page, ctx, login_id: str, password: str,
+                   wait_seconds: int = AUTO_LOGIN_WAIT_SECONDS) -> dict:
+    """열린 로그인 창에서 아이디·비밀번호를 채우고 결과를 확인한다(자동 우회 없음).
+
+    반환: {"ok": bool, "detail": str, "blocked": str|None, "cookies": int}
+    """
+    try:
+        page.goto(_login_url(), wait_until="domcontentloaded", timeout=60000)
+    except Exception as exc:
+        return {"ok": False, "detail": f"로그인 페이지를 열지 못했습니다({_wish_exception(exc)})", "blocked": None}
+    try:
+        page.bring_to_front()      # 확인 화면(2단계 인증 등)이 뜨면 사용자가 바로 볼 수 있게
+    except Exception:
+        pass
+    if not _fill_login_id(page, login_id):
+        return {"ok": False, "detail": "로그인 화면에서 아이디 칸을 찾지 못했습니다.", "blocked": None}
+    if not _fill_login_password(page, password):
+        return {"ok": False, "detail": "로그인 화면에서 비밀번호 칸을 찾지 못했습니다.", "blocked": None}
+    method = _submit_login(page)
+    if not method:
+        return {"ok": False, "detail": "로그인 버튼을 찾지 못했습니다(화면에서 직접 눌러 주세요).", "blocked": None}
+
+    deadline = time.time() + max(5, int(wait_seconds or 0))
+    while time.time() < deadline:
+        status, err = _login_probe(ctx)
+        if status == 200:
+            return {"ok": True, "detail": f"로그인 확인(HISTORY_API 200 · {method})", "blocked": None}
+        text = _body_text(page)
+        blocked = login_blocked_reason(text)
+        if blocked:
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            return {"ok": False, "blocked": blocked,
+                    "detail": f"{blocked} — 자동으로 넘기지 않았습니다. 열린 창에서 직접 마쳐 주세요."}
+        wrong = login_error_reason(text)
+        if wrong:
+            return {"ok": False, "detail": wrong, "blocked": None}
+        try:
+            page.wait_for_timeout(int(AUTO_LOGIN_POLL_SECONDS * 1000))
+        except Exception:
+            break
+    facts = _wish_page_facts(page)
+    return {"ok": False, "blocked": None,
+            "detail": f"{wait_seconds}초 안에 로그인이 확인되지 않았습니다(현재 URL: {facts.get('url') or '알 수 없음'})"}
+
+
+def _save_login_state(ctx) -> str:
+    """로그인 성공 후 세션 백업(storage_state)을 저장하고 경로/사유를 돌려준다."""
+    try:
+        ctx.storage_state(path=STATE_FILE)
+        return str(Path(STATE_FILE).resolve())
+    except Exception as exc:
+        return f"저장 실패({type(exc).__name__})"
+
+
+def run_auto_login(mode: str = "desktop", login_id: str = "", password: str | None = None,
+                   save: bool = False, wait_seconds: int = AUTO_LOGIN_WAIT_SECONDS) -> int:
+    """한 번 누르면 카카오 로그인이 끝나는 자동 로그인(웹 조종판·CLI 공용).
+
+    · 비밀번호는 인자로 받거나(웹), 이 PC에 저장된 DPAPI 암호문에서만 읽는다.
+    · CLI 에서 저장값이 없으면 getpass 로 숨겨 입력받는다(명령줄·로그에 남기지 않음).
+    · 캡차·2단계 인증·다른 기기 확인이 뜨면 우회하지 않고 창을 앞으로 보여 준 뒤 멈춘다.
+    반환: 0 성공 / 1 실패 / 3 로그인은 됐지만 신청 화면 검증 실패
+    """
+    from playwright.sync_api import sync_playwright
+
+    login_id = str(login_id or "").strip()
+    saved = load_credentials(login_id or None)
+    if not login_id and saved:
+        login_id = saved["login_id"]
+    if not login_id:
+        ids = accounts_login_ids()
+        if len(ids) == 1:
+            login_id = ids[0]
+        else:
+            print("[자동 로그인] 아이디를 고르지 않았습니다." +
+                  (" accounts.txt 의 아이디 중 하나를 --login-id 로 지정해 주세요." if ids else
+                   " accounts.txt 에 아이디를 먼저 적어 주세요(웹 조종판 [⚙ 아이디 관리])."))
+            return 1
+    if saved and saved["login_id"].lower() != login_id.lower():
+        saved = None
+    if not password:
+        password = (saved or {}).get("password") or ""
+    if not password:
+        if sys.stdin and sys.stdin.isatty():
+            import getpass
+            password = getpass.getpass(f"카카오 비밀번호({login_id}, 화면에 남지 않음): ")
+        if not password:
+            print("[자동 로그인] 비밀번호가 없습니다. 웹 조종판에서 입력하거나, 저장된 암호가 있는지 확인해 주세요.")
+            return 1
+
+    print(f"[자동 로그인] {login_id} · 비밀번호 {mask_password(password)}")
+    ok = False
+    verify_status, verify_err = None, ""
+    with sync_playwright() as p:
+        ctx = _launch(p, headless=False, mode=mode)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        try:
+            if _ensure_session(ctx):
+                print("[자동 로그인] 이미 로그인 세션이 있습니다 — 세션만 다시 저장했습니다.")
+                _save_login_state(ctx)
+                ok = True
+            else:
+                print("[자동 로그인] 열린 창에서 아이디·비밀번호를 채우고 로그인합니다…")
+                result = _login_attempt(page, ctx, login_id, password, wait_seconds)
+                if result["ok"]:
+                    try:
+                        page.wait_for_timeout(1500)      # 쿠키 안정화
+                    except Exception:
+                        pass
+                    saved_path = _save_login_state(ctx)
+                    print(f"[자동 로그인] 성공 — {result['detail']} · 세션 저장: {saved_path}")
+                    ok = True
+                else:
+                    print(f"[자동 로그인] 실패 — {result['detail']}")
+                    if result.get("blocked"):
+                        print("  → 열린 크롬 창에서 확인을 마친 뒤 [로그인 확인]을 눌러 주세요.")
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+        if ok:
+            try:
+                state = login_state()
+                print(f"[자동 로그인] 지금 상태: {state.get('detail')}")
+            except Exception:
+                pass
+            try:
+                verify_status, verify_err = _verify_mobile_session(p)
+            except Exception as exc:
+                verify_status, verify_err = "launch_error", str(exc)[:80]
+
+    if ok:
+        if verify_status == 200:
+            print("  - [검증] 신청 화면(모바일 모드)에서도 세션 유지 확인 (HISTORY_API 200)")
+        elif verify_status == "launch_error":
+            print(f"  - [안내] 신청 화면 검증은 건너뜀({verify_err}).")
+        else:
+            print(f"  - [경고] 신청 화면(모바일 모드)에서 세션이 인식되지 않습니다(HTTP {verify_status}).")
+            return 3
+        if save:
+            res = save_credentials(login_id, password)
+            if res.get("ok"):
+                print(f"  - [저장] 이 PC에만 암호를 암호화 저장했습니다(DPAPI · {Path(res['path']).name}).")
+            else:
+                print(f"  - [저장 안 함] {res.get('error')}")
+        return 0
+    return 1
 
 
 def run_login(mode: str = "desktop", login_id: str = "") -> int:
@@ -3541,6 +3940,35 @@ def _run_apply_step(page, candidates: list, args, summaries: list[str]) -> int:
     return 0 if fail == 0 else 3
 
 
+def _pre_run_auto_login(args) -> None:
+    """실행 전 세션이 만료됐고 이 PC에 저장된 암호가 있으면 자동 로그인을 **한 번** 시도한다.
+
+    - 이미 로그인 상태(200)·확인 불가(네트워크)면 아무 것도 하지 않는다.
+    - 자동 로그인이 막히면(캡차·2단계 인증) 창을 앞에 보여 주고 파이프라인은 기존 오류로 안내한다.
+    """
+    if getattr(args, "auto_login", False):
+        return                    # --auto-login 은 main() 에서 이미 처리했다
+    try:
+        state = login_state()
+    except Exception:
+        return
+    if state.get("state") != "none":
+        return
+    saved = load_credentials()
+    if not saved:
+        return
+    print("[로그인] 저장된 세션이 만료됐습니다 — 이 PC에 저장된 암호로 자동 로그인을 1회 시도합니다.")
+    try:
+        rc = run_auto_login(login_id=saved["login_id"], password=saved["password"])
+    except Exception as exc:
+        print(f"[로그인] 자동 로그인 중 오류: {type(exc).__name__}: {str(exc)[:120]}")
+        return
+    if rc == 0:
+        print("[로그인] 자동 로그인 완료 — 이어서 실행합니다.")
+    else:
+        print("[로그인] 자동 로그인도 실패했습니다 — 아래 안내대로 직접 로그인해 주세요.")
+
+
 def run_pipeline(candidates: list, args) -> int:
     from playwright.sync_api import sync_playwright
 
@@ -3548,6 +3976,7 @@ def run_pipeline(candidates: list, args) -> int:
     print(f"[단계] {' → '.join(STEP_LABELS[step] for step in steps)} (체크된 단계만)")
     summaries = []
     rc = 0
+    _pre_run_auto_login(args)
     with sync_playwright() as p:
         ctx = _launch(p, headless=args.headless, mode="mobile")
         try:
@@ -3563,7 +3992,8 @@ def run_pipeline(candidates: list, args) -> int:
                 print(f"       (핵심: gift.kakao.com {_domain_count(summary, 'gift.kakao.com')}개 / "
                       f"kakao.com {_domain_count(summary, 'kakao.com')}개 / "
                       f"shopping-userauth-web.kakao.com {_domain_count(summary, 'shopping-userauth-web.kakao.com')}개)")
-                print(r"       먼저 웹 조종판의 [카카오 로그인 창 열기](또는 scripts\run_login.bat)로 로그인을 끝까지 마쳐 주세요.")
+                print(r"       먼저 웹 조종판의 [🔐 자동 로그인] 또는 [카카오 로그인 창 열기](scripts\run_login.bat)로 "
+                      "로그인을 끝까지 마쳐 주세요.")
                 print("       (체험단 화면에서 뜨는 '카카오 계정으로 로그인하기'로는 gift 세션이 만들어지지 않습니다.)")
                 return 2
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -3583,7 +4013,8 @@ def run_pipeline(candidates: list, args) -> int:
                         if not result["ok"]:
                             rc = max(rc, 3)
                 except LoginRequired as exc:
-                    message = "[중단] 로그인이 풀렸습니다. 웹 조종판의 [카카오 로그인 창 열기]로 다시 로그인한 뒤 재실행하세요."
+                    message = ("[중단] 로그인이 풀렸습니다. 웹 조종판의 [🔐 자동 로그인](또는 [카카오 로그인 창 열기])으로"
+                               " 다시 로그인한 뒤 재실행하세요.")
                     print(f"{message} ({exc})" if step == "wish" and str(exc) else message)
                     rc = 2
                     break
@@ -3675,6 +4106,12 @@ def main(argv=None) -> int:
                          "로그인 창에 미리 채운다(비밀번호는 채우지 않음)")
     ap.add_argument("--logout", action="store_true",
                     help="저장된 카카오 로그인 세션을 지운다(다른 계정으로 다시 로그인할 수 있게)")
+    ap.add_argument("--auto-login", dest="auto_login", action="store_true",
+                    help="저장된 아이디·(선택 저장된) 비밀번호로 한 번에 카카오 로그인 — 캡차·2단계 인증은 멈추고 창을 보여 준다")
+    ap.add_argument("--save-password", dest="save_password", action="store_true",
+                    help="--auto-login 과 함께: 로그인 성공 뒤 이 PC에만 암호화 저장(Windows DPAPI · 평문 저장 없음)")
+    ap.add_argument("--delete-password", dest="delete_password", action="store_true",
+                    help="이 PC에 저장된 암호(credentials.dat)를 지운다 — 로그인 세션은 그대로")
     ap.add_argument("--dry-run", action="store_true", help="실제 신청 없이 후보 목록만 출력")
     ap.add_argument("--steps", type=parse_steps, default="",
                     help="실행할 단계 (기본: apply,wish,win = 셋 다)")
@@ -3716,6 +4153,21 @@ def main(argv=None) -> int:
 
     if args.logout:
         return 0 if logout().get("ok") else 1
+
+    if args.delete_password:
+        res = delete_credentials()
+        print(f"[저장된 암호] {res.get('detail') or res.get('error')}")
+        return 0 if res.get("ok") else 1
+
+    if args.auto_login:
+        try:
+            return run_auto_login(login_id=args.login_id or "", save=args.save_password)
+        except ImportError:
+            print("[오류] playwright 가 설치되지 않았습니다. run.bat 을 다시 실행해 주세요(자동 설치).")
+            return 1
+        except Exception as exc:
+            print(f"[오류] 자동 로그인 실행 실패: {_browser_hint(exc) or f'{type(exc).__name__}: {exc}'}")
+            return 1
 
     if args.setup_notion:
         return 0 if setup_notion() else 1

@@ -3730,6 +3730,130 @@ def test_wish_diagnostics():
         path.unlink(missing_ok=True)
 
 
+# --------------------- 19부: 자동 로그인 · 암호 저장
+def test_auto_login():
+    from types import SimpleNamespace
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    print("[19/21] 자동 로그인 — DPAPI 저장(모의) · 마스킹 · 차단 화면 · 웹 API")
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "credentials.dat"
+        fake_protect = lambda data: bytes(b ^ 0x5A for b in data)
+        fake_unprotect = lambda data: bytes(b ^ 0x5A for b in data)
+
+        # 1) DPAPI 없는 환경 → 저장하지 않는다(평문 대체 없음)
+        with patch.object(main, "dpapi_available", return_value=False):
+            res = main.save_credentials("me@kakao.com", "pw-1234", path=path)
+        check("암호 저장: DPAPI 없으면 저장 안 함(평문 대체 없음)",
+              res.get("ok") is False and "Windows" in res.get("error", "") and not path.exists(), str(res))
+
+        # 2) DPAPI(모의) 있으면 암호문만 기록
+        with (patch.object(main, "dpapi_available", return_value=True),
+              patch.object(main, "dpapi_protect", side_effect=fake_protect),
+              patch.object(main, "dpapi_unprotect", side_effect=fake_unprotect)):
+            res = main.save_credentials("me@kakao.com", "pw-1234", path=path)
+            raw = path.read_bytes() if path.exists() else b""
+            check("암호 저장: DPAPI 암호문만 기록(평문 없음)",
+                  res.get("ok") and raw.startswith(main.CREDENTIALS_MAGIC)
+                  and b"pw-1234" not in raw and b"me@kakao.com" not in raw, f"{res} {raw[:8]!r}")
+            saved = main.load_credentials(path=path)
+            check("암호 저장: 같은 PC에서 복호화", saved and saved["login_id"] == "me@kakao.com"
+                  and saved["password"] == "pw-1234", str(saved))
+            check("암호 저장: 다른 아이디로는 꺼내지 않음", main.load_credentials("other@kakao.com", path=path) is None)
+            state = main.credentials_state(path=path)
+            check("암호 상태: 아이디는 가리고 비밀번호는 돌려주지 않음",
+                  state["saved"] and "password" not in state and state["masked"] != "me@kakao.com", str(state))
+            check("비밀번호 마스크: 원문 대신 ●●●●", main.mask_password("pw-1234") == "●●●●")
+
+        # 3) 파일이 깨져 있으면 조용히 None(로그인 자체는 계속)
+        path.write_bytes(b"KGT1broken")
+        with (patch.object(main, "dpapi_available", return_value=True),
+              patch.object(main, "dpapi_unprotect", side_effect=OSError("bad"))):
+            check("암호 저장: 손상 파일은 무시", main.load_credentials(path=path) is None)
+        res = main.delete_credentials(path=path)
+        check("암호 삭제: 파일 제거", res.get("ok") and not path.exists(), str(res))
+        check("암호 삭제: 없을 때도 성공", main.delete_credentials(path=path).get("ok") is True)
+
+    # 4) 차단·오류 화면 문구
+    check("차단 감지: 캡차", "캡차" in (main.login_blocked_reason("자동입력 방지 문자를 입력하세요") or ""))
+    check("차단 감지: 2단계 인증", "2단계" in (main.login_blocked_reason("2단계 인증을 진행해 주세요") or ""))
+    check("차단 감지: 다른 기기", "다른 기기" in (main.login_blocked_reason("다른 기기에서 로그인했어요") or ""))
+    check("차단 감지: 평범한 화면은 통과", main.login_blocked_reason("카카오톡으로 로그인") is None)
+    check("오류 감지: 비밀번호 불일치", main.login_error_reason("비밀번호가 올바르지 않습니다") is not None)
+    check("오류 감지: 평범한 화면은 없음", main.login_error_reason("카카오계정으로 로그인") is None)
+
+    # 5) 로그인 시도 — 차단 화면이면 멈추고 창을 앞으로
+    class _FakePage:
+        def __init__(self, text):
+            self.text = text
+            self.front = 0
+            self.url = "https://accounts.kakao.com/login"
+
+        def goto(self, url, wait_until=None, timeout=None):
+            self.url = url
+
+        def bring_to_front(self):
+            self.front += 1
+
+        def inner_text(self, sel, timeout=None):
+            return self.text
+
+        def wait_for_timeout(self, ms):
+            return None
+
+    page = _FakePage("2단계 인증을 진행해 주세요")
+    with (patch.object(main, "_fill_login_id", return_value=True),
+          patch.object(main, "_fill_login_password", return_value=True),
+          patch.object(main, "_submit_login", return_value="Enter"),
+          patch.object(main, "_login_probe", return_value=(401, ""))):
+        result = main._login_attempt(page, SimpleNamespace(), "me@kakao.com", "pw-1234", wait_seconds=5)
+    check("로그인 시도: 2단계 인증은 우회하지 않고 멈춤",
+          result["ok"] is False and result.get("blocked") and page.front >= 1, str(result))
+    check("로그인 시도: 결과 어디에도 비밀번호 원문 없음", "pw-1234" not in json.dumps(result, ensure_ascii=False))
+
+    ok_page = _FakePage("로그인 중")
+    with (patch.object(main, "_fill_login_id", return_value=True),
+          patch.object(main, "_fill_login_password", return_value=True),
+          patch.object(main, "_submit_login", return_value="Enter"),
+          patch.object(main, "_login_probe", return_value=(200, ""))):
+        result = main._login_attempt(ok_page, SimpleNamespace(), "me@kakao.com", "pw-1234", wait_seconds=5)
+    check("로그인 시도: 로그인 감지되면 성공", result["ok"] is True, str(result))
+
+    # 6) 비밀번호가 없으면 로그인하지 않고 1 (저장값도 없음)
+    with (patch.object(main, "load_credentials", return_value=None),
+          patch.object(main, "accounts_login_ids", return_value=["me@kakao.com"]),
+          patch.object(sys, "stdin", io.StringIO(""))):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main.run_auto_login(login_id="me@kakao.com")
+    check("자동 로그인: 비밀번호 없으면 실행하지 않음", rc == 1 and "비밀번호" in out.getvalue(), out.getvalue())
+
+    # 7) 웹 API — 비밀번호 없으면 거부, 응답에 비밀번호가 없음
+    import web_ui
+    web_ui.reset_state()
+    with patch.object(main, "load_credentials", return_value=None):
+        r = web_ui.start_auto_login("me@kakao.com", "", False)
+    check("웹 자동 로그인: 비밀번호 없으면 거부", r.get("ok") is False and "비밀번호" in r.get("error", ""), str(r))
+    check("웹 자동 로그인: 응답에 비밀번호 없음", "password" not in r)
+    with patch.object(web_ui, "job_running", return_value=True):
+        r = web_ui.start_auto_login("me@kakao.com", "pw-1234", False)
+    check("웹 자동 로그인: 신청 중이면 거부", r.get("ok") is False and "도는 중" in r.get("error", ""), str(r))
+    web_ui.reset_state()
+
+    # 8) 화면(HTML) — 버튼·모달·기본 체크 해제
+    html = web_ui.PAGE_HTML
+    check("웹 화면: [🔐 자동 로그인]·[로그아웃(세션 삭제)]·[저장된 암호 삭제]",
+          all(f'id="{el}"' in html for el in ("btnAutoLogin", "btnLogout", "btnDeletePassword", "autoModal")))
+    check("웹 화면: 저장 체크박스 기본 해제 · 이 PC에만 암호화 저장 문구",
+          '<input type="checkbox" id="autoSave">' in html and "이 PC에만 암호화 저장" in html)
+
+    # 9) CLI 옵션
+    check("CLI 옵션: --auto-login · --save-password · --delete-password",
+          all(flag in (ROOT / "main.py").read_text(encoding="utf-8")
+              for flag in ('"--auto-login"', '"--save-password"', '"--delete-password"')))
+
+
 if __name__ == "__main__":
     test_filter()
     test_apply_flow()
@@ -3749,6 +3873,7 @@ if __name__ == "__main__":
     test_step_checkboxes()
     test_winners_overview()
     test_wish_diagnostics()
+    test_auto_login()
     cleanup()
     print()
     if FAILS:

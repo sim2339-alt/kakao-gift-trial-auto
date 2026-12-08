@@ -65,6 +65,7 @@ STATE = {
     "columns": None,         # 노션 참가자 열 목록(한 번 읽어 캐시)
     "columns_error": None,   # 열 목록을 못 읽은 사유(화면에 그대로 보여 준다)
     "auto_column": None,     # 마지막 닉네임 자동 매칭 결과(적용·생략 사유까지)
+    "auto": None,            # 진행 중인 자동 로그인 작업 {"thread", "started_at", "login_id"}
 }
 
 
@@ -77,7 +78,7 @@ def reset_state():
         STATE.update({"job": None, "console": [], "phase": "idle", "started_at": None,
                       "finished_at": None, "summary": None, "proc": None,
                       "login": None, "login_checked_at": None, "columns": None,
-                      "columns_error": None, "auto_column": None})
+                      "columns_error": None, "auto_column": None, "auto": None})
     reset_wish()
 
 
@@ -881,6 +882,86 @@ def logout_kakao() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 3-A2. 자동 로그인 — 한 번 누르면 아이디·비밀번호로 로그인하고 세션을 저장한다
+#   · 비밀번호는 화면·로그·응답 어디에도 남기지 않고 main.run_auto_login 으로만 넘긴다.
+#   · 저장은 사용자가 체크했을 때만(Windows DPAPI · credentials.dat · 이 PC에만).
+# ---------------------------------------------------------------------------
+def _auto_blocked() -> str | None:
+    if job_running():
+        return "자동 신청이 도는 중입니다. 끝난 뒤에 자동 로그인해 주세요."
+    with WISH["lock"]:
+        if WISH.get("phase") == "running":
+            return "위시 정리가 도는 중입니다. 끝난 뒤에 자동 로그인해 주세요."
+    proc = STATE.get("proc")
+    if proc is not None and proc.poll() is None:
+        return "로그인 창이 이미 열려 있습니다. 그 창을 닫은 뒤에 다시 눌러 주세요."
+    if (STATE.get("auto") or {}).get("thread") and STATE["auto"]["thread"].is_alive():
+        return "자동 로그인이 이미 도는 중입니다. 끝날 때까지 기다려 주세요."
+    return None
+
+
+def start_auto_login(login_id: str = "", password: str = "", save: bool = False) -> dict:
+    """웹 [🔐 자동 로그인] — 백그라운드 스레드로 main.run_auto_login 을 돌린다.
+
+    반환값에는 비밀번호를 담지 않는다. 화면은 로그(/api/log)로 진행 상황을 본다.
+    """
+    blocked = _auto_blocked()
+    if blocked:
+        return {"ok": False, "error": blocked}
+    login_id = normalize_login_id(login_id)
+    if not login_id:
+        saved_ids = [a["account"] for a in (read_accounts().get("accounts") or [])]
+        if len(saved_ids) == 1:
+            login_id = saved_ids[0]
+        else:
+            return {"ok": False, "error": "아이디를 골라 주세요(accounts.txt 에 아이디가 여러 개 있습니다)."}
+    password = str(password or "")
+    if not password and not main.load_credentials(login_id):
+        return {"ok": False, "error": "비밀번호를 입력해 주세요(이 아이디로 저장된 암호가 없습니다)."}
+    save = bool(save)
+    with STATE["lock"]:
+        STATE["auto"] = {"thread": None, "started_at": now_text(), "login_id": login_id}
+    add_line(f"[자동 로그인] {login_id} 로 로그인을 시작합니다" + (" · 성공하면 이 PC에만 암호 저장" if save else ""))
+
+    def run():
+        writer = LineWriter(add_line)
+        rc = -1
+        old_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO("")      # 웹에서는 getpass 로 묻지 않는다
+            with contextlib.redirect_stdout(writer):
+                rc = main.run_auto_login(login_id=login_id, password=password or None, save=save)
+        except Exception as exc:
+            add_line(f"[자동 로그인] 오류: {type(exc).__name__}: {str(exc)[:140]}")
+        finally:
+            sys.stdin = old_stdin
+            writer.flush()
+            state = check_login()
+            with STATE["lock"]:
+                if isinstance(STATE.get("auto"), dict):
+                    STATE["auto"]["thread"] = None
+            add_line(f"[자동 로그인] 끝(코드 {rc}) · 로그인 상태: {state.get('state')} ({state.get('detail')})")
+
+    thread = threading.Thread(target=run, daemon=True, name="auto-login")
+    with STATE["lock"]:
+        STATE["auto"]["thread"] = thread
+    thread.start()
+    return {"ok": True, "login_id": login_id, "save": save}
+
+
+def delete_saved_password() -> dict:
+    """[저장된 암호 삭제] — credentials.dat 만 지운다(로그인 세션은 그대로)."""
+    if job_running():
+        return {"ok": False, "error": "자동 신청이 도는 중입니다. 끝난 뒤에 지워 주세요."}
+    res = main.delete_credentials()
+    if res.get("ok"):
+        add_line(f"[저장된 암호] {res.get('detail')}")
+    else:
+        add_line(f"[저장된 암호] {res.get('error')}")
+    return res
+
+
+# ---------------------------------------------------------------------------
 # 3-B. 위시 정리(발표 완료) — 내 브라우저 세션으로 위시 목록을 읽어 노션 차집합만 지운다
 #   ① 미리보기: 위시 읽기 → 노션 행·모집 중 목록과 대조 → 삭제 후보만 표시(지우지 않음)
 #   ② 삭제: 미리보기 지문(token)이 그대로일 때만, 확인 문구를 받은 경우에만 삭제
@@ -1143,9 +1224,14 @@ def api_status() -> dict:
         login = {"state": "unknown", "detail": "아직 확인하지 않았습니다."}
     job = log_payload(0)
     job.pop("lines", None)
+    auto = STATE.get("auto") or {}
+    auto_running = bool(auto.get("thread") and auto["thread"].is_alive())
     return {
         "version": APP_VERSION,
         "login": {**login, "checked_at": checked_at},
+        "credential": main.credentials_state(),
+        "auto_login": {"running": auto_running, "login_id": auto.get("login_id"),
+                        "started_at": auto.get("started_at")},
         "notion": notion,
         "job": job,
     }
@@ -1569,6 +1655,12 @@ class Handler(BaseHTTPRequestHandler):
                                       payload.get("confirm_text") or ""))
         elif path == "/api/check-login":
             self._json({"ok": True, **check_login()})
+        elif path == "/api/auto-login":
+            self._json(start_auto_login(payload.get("login_id") or "",
+                                        payload.get("password") or "",
+                                        bool(payload.get("save"))))
+        elif path == "/api/credentials-delete":
+            self._json(delete_saved_password())
         elif path == "/api/logout":
             r = logout_kakao()
             self._json({"ok": r["ok"], "state": r.get("state"), "detail": r.get("state", {}).get("detail"),
@@ -1756,9 +1848,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <h1>카카오 체험단 자동 신청<small>내 PC용 조종판 · 127.0.0.1 전용 · v<span id="ver">-</span></small></h1>
     <div class="pills">
       <span id="loginPill" class="pill"><i class="dot"></i>로그인 확인 중…</span>
+      <button class="btn" id="btnAutoLogin">🔐 자동 로그인</button>
       <button class="btn" id="btnCheckLogin">로그인 확인</button>
       <button class="btn" id="btnLogin">카카오 로그인 창 열기</button>
-      <button class="btn" id="btnLogout">카카오 로그아웃</button>
+      <button class="btn" id="btnLogout">로그아웃(세션 삭제)</button>
+      <button class="btn" id="btnDeletePassword">저장된 암호 삭제</button>
     </div>
   </header>
   <p class="hint" style="margin:-8px 0 16px">한 화면에서 끝납니다 — ① [카카오 로그인 창 열기]를 누르고 <b>팝업에서 아이디를 고르면</b> 로그인 창이 열립니다(처음 한 번 · 아이디는 미리 채워지고 비밀번호 칸으로 커서 이동 — 비밀번호만 치고 Enter) → ② 기록할 담당자 열(닉네임과 비슷한 열은 자동 선택) → ③ [후보 목록 불러오기] → ④ [자동 신청 시작]</p>
@@ -1773,7 +1867,8 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <button class="btn" id="btnEditAccounts" type="button">📝 메모장 편집</button>
       <button class="btn" id="btnManageAccounts" type="button">⚙ 아이디 관리</button>
     </div>
-    <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있고, <b>[카카오 로그인 창 열기]를 누르면 팝업에서 골라 바로 열 수 있습니다</b>(↑/↓·1~9·Enter=열기, Esc=닫기). 고른 아이디는 로그인 화면 <b>아이디 칸에 미리 채워지고 커서는 비밀번호 칸으로 이동</b>합니다 — 마우스 없이 비밀번호만 치고 Enter. 비밀번호는 채우지도 저장하지도 않습니다.</p>
+    <p class="hint" id="accountsHint">메모장(<code>accounts.txt</code>)에 <b>한 줄에 하나씩</b> 카카오 로그인 아이디를 적어 두면 여기서 골라 쓸 수 있고, <b>[카카오 로그인 창 열기]를 누르면 팝업에서 골라 바로 열 수 있습니다</b>(↑/↓·1~9·Enter=열기, Esc=닫기). 고른 아이디는 로그인 화면 <b>아이디 칸에 미리 채워지고 커서는 비밀번호 칸으로 이동</b>합니다 — 마우스 없이 비밀번호만 치고 Enter. <b>[🔐 자동 로그인]</b>은 비밀번호까지 채워 한 번에 끝냅니다(원하면 이 PC에만 암호화 저장).</p>
+    <p class="hint" id="credHint" style="margin-top:-4px"></p>
     <div class="banner" id="accountsBanner"></div>
     <div id="accountsEditor" style="display:none">
       <p class="hint" style="margin-top:12px">한 줄에 하나씩: <code>아이디</code> 또는 <code>별명 | 아이디</code> · <code>#</code> 뒤는 주석으로 무시합니다.</p>
@@ -1963,6 +2058,34 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <button class="btn" id="btnLoginManage" type="button">✏️ 아이디 관리</button>
       <button class="btn" id="btnLoginNoId" type="button">(아이디 입력 없이 그냥 열기)</button>
       <button class="btn" id="btnLoginModalClose" type="button">닫기</button>
+    </div>
+  </div>
+</div>
+
+<!-- 자동 로그인 팝업: 아이디·비밀번호를 한 번에 채워 로그인 -->
+<div class="modal-back" id="autoModal" role="dialog" aria-modal="true" aria-labelledby="autoModalTitle">
+  <div class="modal">
+    <h3 id="autoModalTitle" tabindex="-1">🔐 자동 로그인</h3>
+    <p class="hint">아이디와 비밀번호를 채우고 로그인 버튼까지 누릅니다. 성공하면 세션을 저장해 다음 실행은 로그인 없이 바로 시작합니다. 캡차·2단계 인증·다른 기기 확인이 뜨면 <b>자동으로 넘기지 않고</b> 열린 창을 앞에 보여 주며 멈춥니다.</p>
+    <div class="row">
+      <label class="field">카카오 아이디
+        <select id="autoLoginId"><option value="">(아이디 없음)</option></select>
+      </label>
+      <label class="field">비밀번호 <span class="muted" id="autoPwNote"></span>
+        <input type="password" id="autoPassword" autocomplete="current-password" spellcheck="false" placeholder="저장된 암호가 있으면 비워 둘 수 있습니다">
+      </label>
+    </div>
+    <label class="check" style="margin-top:6px">
+      <input type="checkbox" id="autoSave"> 이 PC에만 암호화 저장 (Windows DPAPI · 기본: 저장 안 함)
+    </label>
+    <p class="hint">저장하면 프로그램 폴더의 <code>credentials.dat</code> 하나에 DPAPI(이 PC·이 윈도우 계정 전용) 암호문으로만 남습니다. 평문·클라우드·깃허브로는 가지 않으며, 화면·로그·보고에도 비밀번호를 남기지 않습니다(●●●●).</p>
+    <div class="banner" id="autoBanner"></div>
+    <div class="modal-foot">
+      <span class="muted" id="autoFootNote"></span>
+      <span style="display:flex;gap:8px">
+        <button class="btn primary" id="btnAutoRun" type="button">자동 로그인 실행</button>
+        <button class="btn" id="btnAutoClose" type="button">닫기</button>
+      </span>
     </div>
   </div>
 </div>
@@ -2199,6 +2322,74 @@ function closeLoginModal(){
   try{ $("btnLogin").focus(); }catch(e){}
 }
 
+/* ── 자동 로그인 팝업 ──────────────────────────────── */
+let autoModalOpen = false;
+let credState = {};        /* 마지막 /api/status 의 저장된 암호 상태(비밀번호 없음) */
+
+function autoLoginRows(){
+  const saved = lsGet(LOGIN_ID_KEY, null);
+  const rows = accounts.map(a => ({ id: a.account, label: (a.label ? a.label + " · " : "") + a.account }));
+  const cur = $("loginId").value || saved || (rows[0] ? rows[0].id : "");
+  return { rows, cur };
+}
+
+function credMatches(id){
+  return !!(credState && credState.saved
+    && String(credState.login_id || "").toLowerCase() === String(id || "").toLowerCase());
+}
+
+function updateAutoNote(){
+  const id = $("autoLoginId").value;
+  const saved = credMatches(id);
+  $("autoPwNote").textContent = saved ? "· 저장된 암호 있음(비워 두세요)" : "· 저장된 암호 없음";
+  $("autoFootNote").textContent = saved ? "저장된 암호로 진행합니다" : "";
+}
+
+async function openAutoModal(){
+  if(!accounts.length){ try{ await loadAccounts(true); }catch(e){} }
+  const { rows, cur } = autoLoginRows();
+  $("autoLoginId").innerHTML = rows.length
+    ? rows.map(r => `<option value="${esc(r.id)}">${esc(r.label)}</option>`).join("")
+    : `<option value="">(accounts.txt 에 아이디 없음 — [⚙ 아이디 관리])</option>`;
+  $("autoLoginId").value = rows.some(r => r.id === cur) ? cur : (rows[0] ? rows[0].id : "");
+  $("autoPassword").value = "";
+  $("autoSave").checked = false;      /* 기본: 저장 안 함(사용자가 고를 때만) */
+  banner($("autoBanner"), "");
+  updateAutoNote();
+  $("autoModal").style.display = "flex";
+  autoModalOpen = true;
+  try{ (credMatches($("autoLoginId").value) ? $("btnAutoRun") : $("autoPassword")).focus(); }catch(e){}
+}
+
+function closeAutoModal(){
+  autoModalOpen = false;
+  $("autoModal").style.display = "none";
+  $("autoPassword").value = "";       /* 화면에 남기지 않는다 */
+  try{ $("btnAutoLogin").focus(); }catch(e){}
+}
+
+async function runAutoLogin(){
+  const id = $("autoLoginId").value;
+  const pw = $("autoPassword").value;
+  const save = $("autoSave").checked;
+  if(!id){ banner($("autoBanner"), "아이디를 골라 주세요.", "err"); return; }
+  if(!pw && !credMatches(id)){ banner($("autoBanner"), "비밀번호를 입력해 주세요.", "err"); return; }
+  if(save && !confirm("이 PC에만 암호를 암호화 저장할까요?\n(Windows DPAPI · credentials.dat · 깃허브·클라우드로 가지 않음)")) return;
+  const btn = $("btnAutoRun");
+  btn.disabled = true;
+  banner($("autoBanner"), "로그인 중… 열린 크롬 창을 확인해 주세요.", "info");
+  try{
+    const r = await api("/api/auto-login", { login_id: id, password: pw, save });
+    $("autoPassword").value = "";
+    if(!r.ok){ banner($("autoBanner"), r.error || "자동 로그인을 시작하지 못했습니다.", "err"); return; }
+    banner($("autoBanner"), "자동 로그인을 시작했습니다. 진행 상황은 아래 실행 로그에 나옵니다.", "info");
+    closeAutoModal();
+    await refreshStatus();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function pickLoginItem(i){
   if(i < 0 || i >= modalItems.length) return;
   const id = modalItems[i].id;
@@ -2384,6 +2575,12 @@ async function refreshStatus(){
     + (login.checked_at ? " · 확인 " + login.checked_at : "");
 
   /* 저장된 자동 로그인 암호 상태 — 아이디(가림)만 보여 주고 비밀번호는 받지 않는다 */
+  credState = st.credential || {};
+  const autoJob = st.auto_login || {};
+  $("credHint").innerHTML = credState.saved
+    ? `이 PC에 저장된 암호: <b>있음</b> (${esc(credState.masked || credState.login_id || "")} · DPAPI) — [🔐 자동 로그인]이 비밀번호 없이 진행합니다.`
+    : "이 PC에 저장된 암호: <b>없음</b> — [🔐 자동 로그인]에서 한 번 입력하면 이 PC에만 암호화 저장할 수 있습니다.";
+  if(autoJob.running) setPill($("loginPill"), "warn", "자동 로그인 중… " + (autoJob.login_id || ""));
 
   const n = st.notion || {};
   if(n.state === "saved") setPill($("notionPill"), "ok", "노션 설정 저장됨 · " + (n.column || "열 없음"));
@@ -2759,6 +2956,26 @@ $("btnCheckLogin").onclick = async () => {
   const r = await api("/api/check-login", {});
   banner($("runBanner"), "로그인 상태: " + (r.detail || r.state), r.state === "ok" ? "info" : "err");
   refreshStatus();
+};
+$("btnAutoLogin").onclick = openAutoModal;
+$("btnAutoClose").onclick = closeAutoModal;
+$("btnAutoRun").onclick = runAutoLogin;
+$("autoLoginId").addEventListener("change", updateAutoNote);
+$("autoPassword").addEventListener("keydown", (e) => {
+  if(e.key === "Enter"){ try{ e.preventDefault(); }catch(err){} runAutoLogin(); }
+});
+$("autoModal").addEventListener("click", (e) => {
+  if(e.target === $("autoModal")) closeAutoModal();   /* 어두운 바깥을 누르면 닫기 */
+});
+document.addEventListener("keydown", (ev) => {
+  if(ev.key === "Escape" && autoModalOpen){ try{ ev.preventDefault(); }catch(e){} closeAutoModal(); }
+});
+$("btnDeletePassword").onclick = async () => {
+  if(!confirm("이 PC에 저장된 암호를 지울까요?\n(로그인 세션은 그대로 — 로그아웃하려면 [로그아웃(세션 삭제)])")) return;
+  const r = await api("/api/credentials-delete", {});
+  banner($("runBanner"), r.ok ? (r.detail || "저장된 암호를 지웠습니다.") : (r.error || "지우지 못했습니다."),
+    r.ok ? "info" : "err");
+  await refreshStatus();
 };
 $("btnSaveNotion").onclick = async () => {
   const token = $("tokenNew").value.trim();
