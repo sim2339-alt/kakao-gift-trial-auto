@@ -461,6 +461,7 @@ kakao_winners.json 계정 닉네임과 당첨 기록 (자동 생성, 로그인 �
 logs/              결과 CSV · 실패 화면 저장 (자동 생성 · 위시 조회 실패 진단 덤프 `wish_diag_*.txt` 포함)
 updater.py         자동 업데이트 — `update.bat` 더블클릭(git 이면 pull, ZIP 이면 최신 ZIP) · 사용자 파일은 보존
 update.bat         업데이트 실행기
+build_commit.txt   ZIP 배포본에 들어가는 커밋 표기 (로그 맨 위 `[버전] v3.5 (f07a033)` 의 괄호 값 · 업데이트 때 자동 갱신)
 tests/selftest.py  개발자용 자체 점검 (로그인 없이 로직·웹 API 확인)
 ```
 

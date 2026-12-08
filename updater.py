@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,29 @@ KEEP_TOP = {
     "dumps",                   # 화면 덤프
 }
 KEEP_SUFFIX = (".csv",)
+# ZIP 배포본에 커밋 해시를 적어 두는 파일(로그의 [버전] 줄에 쓴다) — 업데이트할 때마다 새 값으로 다시 쓴다.
+COMMIT_STAMP = "build_commit.txt"
+
+
+def _stamp_build_commit(base: Path) -> None:
+    """build_commit.txt 를 GitHub 최신 커밋으로 다시 쓴다(못 받으면 지워서 옛 해시가 남지 않게)."""
+    target = base / COMMIT_STAMP
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{REPO}/commits/main",
+            headers={"User-Agent": "kakao-gift-trial-auto-updater/1.0",
+                     "Accept": "application/vnd.github.sha"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            sha = resp.read().decode("utf-8", errors="replace").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            target.write_text(sha + "\n", encoding="utf-8")
+            return
+    except Exception:
+        pass
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _git_pull(base: Path) -> dict:
@@ -100,6 +124,7 @@ def _zip_update(base: Path) -> dict:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             copied += 1
+    _stamp_build_commit(base)
     return {"ok": True, "method": "zip", "changed": copied > 0,
             "message": (f"{copied}개 파일을 새 버전으로 바꿨습니다. 이 창을 닫고 run.bat 을 다시 실행해 주세요."
                         if copied else "바꿀 파일이 없습니다(이미 최신).")}

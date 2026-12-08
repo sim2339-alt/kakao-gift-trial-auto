@@ -4,6 +4,9 @@ kakao_profile/
 kakao_state.json
 kakao_winners.json
 
+# ZIP 배포본에 넣는 커밋 표기(배포할 때 생성) — 저장소에는 커밋하지 않음
+build_commit.txt
+
 # 실행 결과물
 logs/
 *.csv

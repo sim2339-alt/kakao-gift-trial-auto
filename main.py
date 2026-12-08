@@ -56,6 +56,8 @@ APP_VERSION = "3.5"
 # 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
 # ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
 BUILD_COMMIT_ENV = "KGT_COMMIT"
+# ZIP 배포본에는 .git 이 없어 커밋을 알 수 없다 — 배포할 때 이 파일에 커밋 해시를 적어 넣는다.
+BUILD_COMMIT_FILE = "build_commit.txt"
 BASE = "https://gift.kakao.com"
 LIST_API = BASE + "/a/partner-trial/api/v1/trial-campaigns"
 HISTORY_API = BASE + "/a/partner-trial/api/v1/trial-campaigns/apply"
@@ -222,13 +224,13 @@ def git_commit_hash(base_dir: Path | None = None) -> str:
     try:
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
     except OSError:
-        return ""
+        head = ""
+    value = ""
     if head.startswith("ref:"):
         ref = head.split(":", 1)[1].strip()
         try:
             value = (git_dir / ref).read_text(encoding="utf-8").strip()
         except OSError:
-            value = ""
             try:                      # refs 가 packed-refs 에만 있는 경우
                 for line in (git_dir / "packed-refs").read_text(encoding="utf-8").splitlines():
                     parts = line.split()
@@ -237,9 +239,16 @@ def git_commit_hash(base_dir: Path | None = None) -> str:
                         break
             except OSError:
                 pass
-    else:
+    elif head:
         value = head              # detached HEAD — 커밋 해시가 그대로 들어 있다
-    return value[:7] if re.fullmatch(r"[0-9a-fA-F]{7,40}", value or "") else ""
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", value or ""):
+        return value[:7]
+    # ZIP 배포본(.git 없음) — 배포할 때 넣어 둔 build_commit.txt 로 판을 확인한다.
+    try:
+        stamped = (base / BUILD_COMMIT_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return stamped[:7] if re.fullmatch(r"[0-9a-fA-F]{7,40}", stamped or "") else ""
 
 
 def version_text() -> str:

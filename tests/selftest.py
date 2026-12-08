@@ -3669,12 +3669,23 @@ def _wish_fails(reason):
 
 
 def test_wish_diagnostics():
+    from tempfile import TemporaryDirectory
+
     print("[18/21] 위시 조회 진단 — 실패 사유가 비지 않고 덤프를 남긴다")
     dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
     before = {p.name for p in dumps}
 
     check("버전 줄: v3.5 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.5 \(.+\)$", main.version_text())),
           main.version_text())
+    with TemporaryDirectory() as _ver_tmp:
+        _ver_base = Path(_ver_tmp)
+        check("버전 줄: .git 없는 ZIP 배포본은 커밋 확인 불가",
+              main.git_commit_hash(_ver_base) == "")
+        (_ver_base / main.BUILD_COMMIT_FILE).write_text("f07a033d2c1b\n", encoding="utf-8")
+        check("버전 줄: ZIP 배포본도 build_commit.txt 로 커밋 표시",
+              main.git_commit_hash(_ver_base) == "f07a033", main.git_commit_hash(_ver_base))
+        (_ver_base / main.BUILD_COMMIT_FILE).write_text("not-a-hash", encoding="utf-8")
+        check("버전 줄: 이상한 build_commit.txt 는 무시", main.git_commit_hash(_ver_base) == "")
 
     # 1) 연결 오류 — 사유에 시도 주소·로그인 상태·현재 URL 이 남는다
     class _Down:
@@ -4320,6 +4331,7 @@ def test_extra_wiring():
     print("[21/21] 배선 — .gitignore·업데이트 보존 목록·README 한 줄")
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     check(".gitignore: credentials.dat 등록", "credentials.dat" in gitignore.splitlines())
+    check("v3.5: build_commit.txt 는 저장소에 커밋하지 않음", "build_commit.txt" in gitignore.splitlines())
     updater = ROOT / "updater.py"
     check("업데이트: updater.py 존재", updater.is_file())
     if updater.is_file():
@@ -4327,6 +4339,8 @@ def test_extra_wiring():
         for name in ("credentials.dat", "accounts.txt", "notion_secret.json", "config.json",
                      "kakao_state.json", "kakao_winners.json", "kakao_profile", "logs"):
             check(f"업데이트 보존 목록: {name}", name in text)
+        check("v3.5: 업데이트가 build_commit.txt 를 새 커밋으로 다시 씀",
+              "_stamp_build_commit(base)" in text and "vnd.github.sha" in text)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for word in ("--auto-login", "credentials.dat", "계정별 참여율", "wish_diag"):
         check(f"README: {word} 안내", word in readme)
