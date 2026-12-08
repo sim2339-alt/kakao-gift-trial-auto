@@ -1572,12 +1572,18 @@ def _run_main(argv: list):
 
 
 def _run_main_collect(argv: list, sink=None) -> tuple[int, list[str]]:
+    """main.py 를 실행하며 줄을 모은다.
+
+    sink 를 주면 그쪽이 화면 로그까지 맡는다(_batch_account.collect 처럼 add_line 을 부른다).
+    여기서 add_line 까지 하면 같은 줄이 작업 로그에 두 번 찍힌다(v3.6.0 수정).
+    """
     lines = []
 
     def collect(line):
         lines.append(line)
-        add_line(line)
-        if sink is not None:
+        if sink is None:
+            add_line(line)
+        else:
             sink(line)
 
     writer = LineWriter(collect)
@@ -2754,7 +2760,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
 const $ = (id) => document.getElementById(id);
 const COLUMN_HINT_DEFAULT = "노션 토큰·DB ID 는 <b>한 번 저장하면 다시 묻지 않습니다.</b> 이번 실행에서 <b>어느 담당자 열에 기록할지</b>만 고르면 됩니다. 고른 열은 다음 실행의 기본값으로 기억됩니다.";
 let mode = "notion";
-let logSince = 0;
+let logSince = 0, logBusy = false;   /* logBusy: 1.2초 폴링과 즉시 호출이 겹쳐 같은 줄을 두 번 붙이지 않게 */
 let busy = false;
 const LOGIN_ID_KEY = "kt_login_id";      /* 마지막으로 고른 로그인 아이디 */
 const ALARM_KEY = "kt_alarm_on";         /* 완료 알람 켜짐(기본 켜짐) */
@@ -3606,8 +3612,12 @@ function showSummary(s){
 }
 
 async function refreshLog(){
+  if(logBusy) return;
+  logBusy = true;
   let r;
-  try { r = await api("/api/log?since=" + logSince); } catch(e) { return; }
+  try { r = await api("/api/log?since=" + logSince); }
+  catch(e) { logBusy = false; return; }
+  logBusy = false;
   if(r.lines && r.lines.length){
     const box = $("log");
     const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;

@@ -3610,7 +3610,7 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.5", main.APP_VERSION == web_ui.APP_VERSION == "3.5")
+    check("버전: main.py와 web_ui.py 모두 3.6.0", main.APP_VERSION == web_ui.APP_VERSION == "3.6.0")
 
 
 
@@ -3675,7 +3675,8 @@ def test_wish_diagnostics():
     dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
     before = {p.name for p in dumps}
 
-    check("버전 줄: v3.5 와 커밋(또는 ZIP 표기)", bool(re.match(r"^\[버전\] v3\.5 \(.+\)$", main.version_text())),
+    check("버전 줄: v3.6.0 와 커밋(또는 ZIP 표기)",
+          bool(re.match(r"^\[버전\] v" + re.escape(main.APP_VERSION) + r" \(.+\)$", main.version_text())),
           main.version_text())
     with TemporaryDirectory() as _ver_tmp:
         _ver_base = Path(_ver_tmp)
@@ -3759,7 +3760,7 @@ def test_wish_diagnostics():
     if new_dumps:
         text = new_dumps[-1].read_text(encoding="utf-8")
         check("진단 덤프: 버전·URL·제목·로그인 폼·API 시도·대체 경로 포함",
-              all(part in text for part in ("[버전] v3.5", "현재 URL:", "페이지 제목:", "로그인 폼:",
+              all(part in text for part in (f"[버전] v{main.APP_VERSION}", "현재 URL:", "페이지 제목:", "로그인 폼:",
                                            "API 시도:", "대체 경로")), text[:400])
         check("진단 덤프: 스크린샷 대신 텍스트 파일(.txt)", new_dumps[-1].suffix == ".txt")
     for path in new_dumps:
@@ -4526,6 +4527,55 @@ def test_v34_ui():
     web_ui.reset_state()
 
 
+def test_v36_log_once():
+    """v3.6.0 — 일괄 실행 때 작업 로그가 두 줄씩 찍히던 버그: 한 줄이 한 번만 찍혀야 한다."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import web_ui
+
+    print("[v3.6.0] 일괄 실행 작업 로그 중복 수정")
+
+    printed = [
+        "[단계] 체험단 응모 → 위시리스트 체재 → 당첨 확인 (체크된 단계만)",
+        "[세션] kakao_state.json 쿠키 18개를 불러왔습니다.",
+        "[신청 시작] 후보 77개 중 상위 77개 (정렬: 인기순)",
+        "  - [1/77] [수플린] 새돌담물 비타민B12 팔기 400g이상 (15~20일) —",
+        "결과 요약: 성공 1건 / 스킵 0건 / 실패·불확실 0건",
+    ]
+
+    def fake_main(argv):
+        for line in printed:
+            print(line)
+        return 0
+
+    web_ui.reset_state()
+    main.reset_stop()
+    with (TemporaryDirectory() as tmp,
+          patch.object(main, "STATE_FILE", str(Path(tmp) / "state")),
+          patch.object(main, "PROFILE_DIR", str(Path(tmp) / "profile")),
+          patch.object(web_ui, "ROOT", Path(tmp)),
+          patch.object(main, "load_credentials", return_value={"login_id": "a", "password": "mock-password"}),
+          patch.object(main, "run_auto_login", return_value=0),
+          patch.object(web_ui, "check_login", return_value={"state": "ok"}),
+          patch.object(main, "load_notion_config", return_value=None),
+          patch.object(main, "main", side_effect=fake_main),
+          patch.object(main, "logout", return_value={"ok": True})):
+        web_ui._run_batch(["a"], {"gap_sec": 0})
+    log_lines = web_ui.log_payload(0)["lines"]
+    twice = [line for line in dict.fromkeys(log_lines) if log_lines.count(line) > 1]
+    check("v3.6.0 작업 로그: 같은 줄이 두 번 찍히지 않음", not twice, str(twice[:3]))
+    check("v3.6.0 작업 로그: main.py 출력이 한 번씩 그대로",
+          all(line in log_lines and log_lines.count(line) == 1 for line in printed), str(log_lines))
+    check("v3.6.0 작업 로그: 진행 줄([1/3]·[일괄])도 한 번씩",
+          log_lines.count("[1/3] 계정 a — 로그인 중…") == 1
+          and len([line for line in log_lines if line.startswith("[일괄] 끝")]) == 1, str(log_lines))
+    html = web_ui.PAGE_HTML
+    check("v3.6.0 화면: 로그 폴링 겹침 방지(logBusy)",
+          "logBusy" in html and "if(logBusy) return;" in html, "")
+    web_ui.reset_state()
+
+
 if __name__ == "__main__":
     test_filter()
     test_apply_flow()
@@ -4550,6 +4600,7 @@ if __name__ == "__main__":
     test_v33_ui()
     test_v34_ui()
     test_v35_ui()
+    test_v36_log_once()
     test_extra_wiring()
     cleanup()
     print()
