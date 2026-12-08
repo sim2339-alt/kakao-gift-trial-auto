@@ -252,6 +252,7 @@ python main.py --login-mobile
 
 신청이 **성공**하면 노션 현황표에 자동으로 한 줄 남깁니다.
 
+> 조종판 노션 영역의 **[📊 계정별 참여율]** 을 누르면 `메인.엽 98%` 처럼 **계정 열별 체크율(퍼센트)만** 칩으로 보여 줍니다(진행 중 행 기준 · 마감 지난 행·삭제 행 제외 · 90%↑ 초록/70~89% 노랑/그 아래 빨강). `python main.py --stats` 도 같은 계산입니다.
 
 - 같은 상품은 **새 행을 만들지 않고** 내 참가자 열만 갱신합니다. (링크의 `campaignId` 로 먼저 찾고, 없으면 상품명으로 찾습니다)
 - 기록 형식: `상품명·브랜드`(제목) / `링크` / `옵션` / `메커니즘`(`상세→위시→옵션→신청`) / `마감일·모집현황`(`D-3 · 120/10명`) / 내 열 `11/20` (날짜만)
@@ -334,6 +335,7 @@ python main.py --login --login-id mom@kakao.com
 python main.py --auto-login --login-id mom@kakao.com
 python main.py --auto-login --save-password
 python main.py --delete-password
+python main.py --stats
 python main.py --logout
 python main.py --dry-run
 python main.py --limit 100
@@ -356,6 +358,7 @@ python main.py --steps wish
 | `--auto-login` | 저장된 아이디·(선택 저장된) 비밀번호로 **한 번에 로그인** — 캡차·2단계 인증이 뜨면 멈추고 창을 보여 줌 | - |
 | `--save-password` | `--auto-login` 과 함께: 성공 뒤 비밀번호를 **이 PC에만 DPAPI 암호화 저장**(`credentials.dat`) | 꺼짐 |
 | `--delete-password` | 이 PC에 저장된 암호(`credentials.dat`)를 지운다(로그인 세션은 그대로) | - |
+| `--stats` | 노션 **계정 열별 참여율(%)** 만 출력하고 종료(진행 중 행 기준) | - |
 | `--dry-run` | 후보 목록만 출력하고 실행 단계는 건너뜀 | - |
 | `--steps` | 실행할 단계를 쉼표로 지정. `--steps apply,win`은 응모 후 당첨 확인, `--steps wish`는 위시리스트 해제만 실행. 지정 순서와 관계없이 응모 → 위시리스트 해제 → 당첨 확인 순으로 실행 | `apply,wish,win` |
 | `--limit N` | 신청할 개수 (`--limit` 을 안 쓰면 실행할 때 물어봅니다) — **`0` 또는 `all` = 제한 없이 전부** | 물어봄(Enter = 100) |

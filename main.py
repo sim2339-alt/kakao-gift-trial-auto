@@ -1126,6 +1126,200 @@ def notion_scan(cfg: dict, transport=None) -> dict | None:
     return None if rows is None else notion_index_from_rows(rows)
 
 
+# ---------------------------------------------------------------------------
+# 4-C. 계정별 참여율 — 노션 DB 의 계정 열(체크박스/참가자 열)이 몇 % 채워졌는지
+#   · 대상 행: 진행 중인 행만(마감일이 지난 행·삭제(archived) 행 제외). 마감일이 없거나 비면 포함.
+#   · 계정 열은 DB 스키마에서 자동 인식한다(하드코딩 없음). 체크박스 열이 있으면 그것을,
+#     없으면 이 앱이 쓰는 rich_text 참가자 열을 계정 열로 본다.
+#   · 계정 수만큼 반복 조회하지 않는다 — 스키마 1회 + 행 조회(페이지)로 끝난다.
+# ---------------------------------------------------------------------------
+NOTION_STATS_CACHE: dict = {"key": None, "at": 0.0, "value": None}
+NOTION_STATS_CACHE_SECONDS = 30
+
+
+def _stats_columns(properties: dict | None) -> list[str]:
+    """참여율을 잴 계정 열 목록 — 체크박스 열 우선, 없으면 rich_text 참가자 열."""
+    props = properties or {}
+    boxes = [name for name, prop in props.items() if (prop or {}).get("type") == "checkbox"]
+    if boxes:
+        return boxes
+    return _participant_columns(props)
+
+
+def _stats_deadline_column(properties: dict | None) -> tuple[str | None, str]:
+    """마감일 열(이름, 종류) — date 열을 우선, 없으면 이름에 '마감'이 든 rich_text."""
+    props = properties or {}
+
+    def by_name(candidates, kinds):
+        for name, prop in candidates:
+            if (prop or {}).get("type") in kinds and ("마감" in name or "종료" in name):
+                return name, (prop or {}).get("type")
+        return None, ""
+
+    items = list(props.items())
+    name, kind = by_name(items, ("date",))
+    if name:
+        return name, "date"
+    name, kind = by_name(items, ("rich_text",))
+    if name:
+        return name, "rich_text"
+    return None, ""
+
+
+def _date_from_text(text: str, today=None):
+    """문자열에서 마감일을 읽는다 — '2026-12-05', '2026.12.05', '12/5', '12월 5일'. 못 읽으면 None."""
+    from datetime import date as _date
+
+    text = str(text or "")
+    full = re.search(r"(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})", text)
+    try:
+        if full:
+            return _date(int(full.group(1)), int(full.group(2)), int(full.group(3)))
+        short = re.search(r"(\d{1,2})\s*[/.월]\s*(\d{1,2})\s*일?", text)
+        if not short:
+            return None
+        base = (today or datetime.now().date())
+        value = _date(base.year, int(short.group(1)), int(short.group(2)))
+        if (base - value).days > 180:          # 연도가 없는 예전 날짜는 내년으로 본다
+            value = _date(base.year + 1, int(short.group(1)), int(short.group(2)))
+        return value
+    except ValueError:
+        return None
+
+
+def _row_deadline(props: dict, name: str | None, kind: str, today):
+    """한 행의 마감일(date) — 마감일 열이 없거나 값이 비면 None(대상에 포함)."""
+    if not name:
+        return None
+    prop = (props or {}).get(name) or {}
+    if kind == "date":
+        value = prop.get("date")
+        start = value.get("start") if isinstance(value, dict) else None
+        if not start:
+            return None
+        try:
+            return datetime.fromisoformat(str(start)[:10]).date()
+        except ValueError:
+            return None
+    return _date_from_text(_plain(prop), today)
+
+
+def _prop_checked(prop: dict | None) -> bool:
+    """계정 열이 '체크됨'인지 — 체크박스 True 또는 rich_text/제목/선택 값이 비어 있지 않음."""
+    prop = prop or {}
+    kind = prop.get("type")
+    if kind == "checkbox":
+        return bool(prop.get("checkbox"))
+    if kind in ("rich_text", "title"):
+        return bool(_plain(prop).strip())
+    if kind in ("select", "status"):
+        value = prop.get(kind)
+        return bool(value.get("name") if isinstance(value, dict) else value)
+    return False
+
+
+def notion_participation(cfg: dict, transport=None, now: datetime | None = None) -> dict:
+    """계정 열별 참여율(%)을 계산한다 — 스키마 1회 + 행 조회(페이지) 1회.
+
+    반환: {"ok": True, "target": N, "total": N, "excluded_deadline": N, "excluded_archived": N,
+           "no_deadline": N, "deadline": 이름|None, "columns": [{"name","checked","total","pct"}]}
+    실패: {"ok": False, "error": "노션 조회 실패: …"}
+    """
+    tr = transport or _notion_http
+    token, db_id = cfg.get("token"), cfg.get("db_id")
+    status, schema, err = tr("GET", f"/databases/{db_id}", None, token)
+    if status != 200 or not isinstance(schema, dict):
+        return {"ok": False, "error": f"노션 조회 실패: {_notion_err(schema, status, err)}"}
+    properties = schema.get("properties") or {}
+    columns = _stats_columns(properties)
+    deadline_name, deadline_kind = _stats_deadline_column(properties)
+    today = (now or datetime.now()).date()
+
+    total = target = excluded_deadline = excluded_archived = no_deadline = 0
+    checked = {name: 0 for name in columns}
+    cursor, pages = None, 0
+    while pages < 50:
+        payload = {"page_size": 100}
+        if cursor:
+            payload["start_cursor"] = cursor
+        status, data, err = tr("POST", f"/databases/{db_id}/query", payload, token)
+        if status != 200 or not isinstance(data, dict):
+            return {"ok": False, "error": f"노션 조회 실패: {_notion_err(data, status, err)}"}
+        for row in data.get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            total += 1
+            if row.get("archived") or row.get("in_trash"):
+                excluded_archived += 1
+                continue
+            props = row.get("properties") or {}
+            deadline = _row_deadline(props, deadline_name, deadline_kind, today)
+            if deadline is not None and deadline < today:
+                excluded_deadline += 1
+                continue
+            if deadline is None and deadline_name:
+                no_deadline += 1
+            target += 1
+            for name in columns:
+                if _prop_checked(props.get(name)):
+                    checked[name] += 1
+        cursor = data.get("next_cursor")
+        pages += 1
+        if not data.get("has_more") or not cursor:
+            break
+
+    accounts = [{"name": name, "checked": checked[name], "total": target,
+                 "pct": (int(round(100 * checked[name] / target)) if target else None)}
+                for name in columns]
+    return {"ok": True, "target": target, "total": total,
+            "excluded_deadline": excluded_deadline, "excluded_archived": excluded_archived,
+            "no_deadline": no_deadline, "deadline": deadline_name, "columns": accounts}
+
+
+def notion_participation_cached(cfg: dict, transport=None, max_age: float | None = None) -> dict:
+    """웹 버튼용 — 30초 안의 같은 조회는 캐시를 돌려준다(실패는 캐시하지 않는다)."""
+    key = (cfg.get("db_id"), hashlib.sha1(str(cfg.get("token") or "").encode("utf-8")).hexdigest()[:8])
+    now = time.time()
+    age_limit = NOTION_STATS_CACHE_SECONDS if max_age is None else float(max_age)
+    if (NOTION_STATS_CACHE.get("key") == key
+            and (now - float(NOTION_STATS_CACHE.get("at") or 0)) <= age_limit
+            and isinstance(NOTION_STATS_CACHE.get("value"), dict)):
+        return dict(NOTION_STATS_CACHE["value"])
+    result = notion_participation(cfg, transport)
+    if result.get("ok"):
+        NOTION_STATS_CACHE.update({"key": key, "at": now, "value": dict(result)})
+    return result
+
+
+def stats_line(result: dict, limit: int = 40) -> str:
+    """참여율 한 줄(CLI·로그 공용) — '메인.엽 98% (49/50) · 서브.오 96% (48/50)'"""
+    if not result.get("ok"):
+        return str(result.get("error") or "노션 조회 실패")
+    parts = []
+    for item in (result.get("columns") or [])[:limit]:
+        pct = "–" if item.get("pct") is None else f"{item['pct']}%"
+        parts.append(f"{item['name']} {pct} ({item.get('checked', 0)}/{item.get('total', 0)})")
+    return " · ".join(parts) or "계정 열이 없습니다"
+
+
+def _print_notion_stats() -> int:
+    """--stats — 노션 계정 열별 참여율만 출력한다."""
+    cfg = load_notion_config()
+    if not cfg:
+        print("[참여율] 노션 설정(notion_secret.json)이 없습니다. 먼저 --setup-notion 으로 설정해 주세요.")
+        return 1
+    result = notion_participation(cfg)
+    if not result.get("ok"):
+        print(f"[참여율] {result.get('error')}")
+        return 1
+    print(f"[참여율] 대상 {result['target']}행(전체 {result['total']}행 · 마감 지난 행 {result['excluded_deadline']}건 제외"
+          f" · 삭제 행 {result['excluded_archived']}건 제외 · 마감일 빈 행 {result['no_deadline']}건 포함)")
+    for item in result["columns"]:
+        pct = "–" if item["pct"] is None else f"{item['pct']}%"
+        print(f"  {item['name']:<18} {pct:>4}  ({item['checked']}/{item['total']})")
+    return 0
+
+
 def _sort_items(items: list, sort_mode: str) -> list:
     """인기순 / 마감임박순 정렬(제자리)."""
     if sort_mode == "deadline":
@@ -4112,6 +4306,8 @@ def main(argv=None) -> int:
                     help="--auto-login 과 함께: 로그인 성공 뒤 이 PC에만 암호화 저장(Windows DPAPI · 평문 저장 없음)")
     ap.add_argument("--delete-password", dest="delete_password", action="store_true",
                     help="이 PC에 저장된 암호(credentials.dat)를 지운다 — 로그인 세션은 그대로")
+    ap.add_argument("--stats", dest="stats", action="store_true",
+                    help="노션 계정 열별 참여율(진행 중 행 기준 퍼센트)만 출력하고 종료")
     ap.add_argument("--dry-run", action="store_true", help="실제 신청 없이 후보 목록만 출력")
     ap.add_argument("--steps", type=parse_steps, default="",
                     help="실행할 단계 (기본: apply,wish,win = 셋 다)")
@@ -4158,6 +4354,9 @@ def main(argv=None) -> int:
         res = delete_credentials()
         print(f"[저장된 암호] {res.get('detail') or res.get('error')}")
         return 0 if res.get("ok") else 1
+
+    if args.stats:
+        return _print_notion_stats()
 
     if args.auto_login:
         try:

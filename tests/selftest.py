@@ -3854,6 +3854,139 @@ def test_auto_login():
               for flag in ('"--auto-login"', '"--save-password"', '"--delete-password"')))
 
 
+# --------------------- 20부: 계정별 참여율
+def _stats_transport(properties, rows, status=200):
+    """노션 스키마 1회 + 행 조회 1회만 응답하는 모의 transport(호출 기록 포함)."""
+    calls = []
+
+    def tr(method, path, payload, token):
+        calls.append((method, path, payload))
+        if method == "GET":
+            return status, ({"properties": properties} if status == 200 else {"message": "Unauthorized"}), None
+        return 200, {"results": rows, "has_more": False, "next_cursor": None}, None
+
+    tr.calls = calls
+    return tr
+
+
+def _cb(name, value):
+    return {name: {"type": "checkbox", "checkbox": value}}
+
+
+def _date(name, value):
+    return {name: {"type": "date", "date": {"start": value} if value else None}}
+
+
+def test_notion_stats():
+    from datetime import datetime
+
+    print("[20/21] 계정별 참여율 — 진행 중 행 기준 %·마감 지난 행 제외·빈 마감일 포함")
+    props = {
+        "메인.엽": {"type": "checkbox", "checkbox": False},
+        "서브.오": {"type": "checkbox", "checkbox": False},
+        "마감일": {"type": "date", "date": None},
+        "메커니즘": {"type": "rich_text", "rich_text": []},
+        "응모제목": {"type": "title", "title": []},
+    }
+    rows = [
+        {"id": "r1", "properties": {**_cb("메인.엽", True), **_cb("서브.오", False), **_date("마감일", "2026-11-30")}},
+        {"id": "r2", "properties": {**_cb("메인.엽", False), **_cb("서브.오", True), **_date("마감일", "2026-12-20")}},
+        {"id": "r3", "properties": {**_cb("메인.엽", True), **_cb("서브.오", True)}},
+        {"id": "r4", "archived": True, "properties": {**_cb("메인.엽", True), **_cb("서브.오", True),
+                                                       **_date("마감일", "2026-12-20")}},
+        {"id": "r5", "properties": {**_cb("메인.엽", False), **_cb("서브.오", False), **_date("마감일", "2026-12-08")}},
+    ]
+    tr = _stats_transport(props, rows)
+    res = main.notion_participation({"token": "t", "db_id": "d"}, transport=tr,
+                                    now=datetime(2026, 12, 8, 12, 0))
+    by_name = {c["name"]: c for c in res.get("columns") or []}
+    check("참여율: 체크박스 계정 열만 자동 인식(하드코딩 없음)",
+          [c["name"] for c in res.get("columns") or []] == ["메인.엽", "서브.오"], str(res))
+    check("참여율: 마감 지난 행·삭제 행 제외, 빈 마감일 포함, 대상 3행",
+          res.get("target") == 3 and res.get("excluded_deadline") == 1
+          and res.get("excluded_archived") == 1 and res.get("no_deadline") == 1, str(res))
+    check("참여율: 체크된 행 ÷ 대상 행 %",
+          by_name["메인.엽"]["checked"] == 1 and by_name["메인.엽"]["pct"] == 33
+          and by_name["서브.오"]["checked"] == 2 and by_name["서브.오"]["pct"] == 67, str(by_name))
+    check("참여율: 스키마 1회 + 행 조회 1회(계정 수만큼 반복 조회 없음)",
+          len([c for c in tr.calls if c[0] == "GET"]) == 1
+          and len([c for c in tr.calls if c[0] == "POST"]) == 1, str(tr.calls))
+
+    # 마감일이 오늘인 행은 진행 중으로 포함
+    check("참여율: 오늘 마감 행은 대상에 포함", res.get("target") == 3)
+
+    # 0건 → 퍼센트 없음(–)
+    tr0 = _stats_transport(props, [])
+    res0 = main.notion_participation({"token": "t", "db_id": "d"}, transport=tr0)
+    check("참여율: 대상 0행이면 pct None(화면 –)", res0.get("target") == 0
+          and all(c["pct"] is None for c in res0["columns"]), str(res0))
+    check("참여율: 0행일 때 한 줄 표시에 –", "–" in main.stats_line(res0), main.stats_line(res0))
+
+    # rich_text 참가자 열(이 앱 현황표) 폴백 + 읽을 수 없는 마감 텍스트는 포함
+    props_text = {
+        "메인.엽": {"type": "rich_text", "rich_text": []},
+        "서브.오": {"type": "rich_text", "rich_text": []},
+        "마감일·모집현황": {"type": "rich_text", "rich_text": []},
+        "메커니즘": {"type": "rich_text", "rich_text": []},
+    }
+    rows_text = [
+        {"id": "a", "properties": {"메인.엽": {"type": "rich_text", "rich_text": [{"plain_text": "12/05"}]},
+                                   "서브.오": {"type": "rich_text", "rich_text": []},
+                                   "마감일·모집현황": {"type": "rich_text",
+                                                "rich_text": [{"plain_text": "D-3 · 120/10명"}]}}},
+    ]
+    tr2 = _stats_transport(props_text, rows_text)
+    res2 = main.notion_participation({"token": "t", "db_id": "d"}, transport=tr2,
+                                     now=datetime(2026, 12, 8, 12, 0))
+    check("참여율: 체크박스가 없으면 rich_text 참가자 열 사용",
+          [c["name"] for c in res2["columns"]] == ["메인.엽", "서브.오"], str(res2["columns"]))
+    check("참여율: 읽을 수 없는 마감 문구(D-3)는 대상에 포함",
+          res2["target"] == 1 and res2["columns"][0]["pct"] == 100, str(res2))
+    check("참여율: 마감 텍스트 날짜 해석", main._date_from_text("~12/05 마감", datetime(2026, 12, 8).date())
+          == datetime(2026, 12, 5).date()
+          and main._date_from_text("12월 20일", datetime(2026, 12, 8).date()) == datetime(2026, 12, 20).date()
+          and main._date_from_text("D-3", datetime(2026, 12, 8).date()) is None)
+
+    # 조회 실패 → "노션 조회 실패: 사유"
+    tr_fail = _stats_transport(props, [], status=401)
+    resf = main.notion_participation({"token": "t", "db_id": "d"}, transport=tr_fail)
+    check("참여율: 조회 실패 사유", resf.get("ok") is False and resf.get("error", "").startswith("노션 조회 실패:"),
+          str(resf))
+
+    # 웹 API — 설정 없음/계산 결과 그대로
+    import web_ui
+    web_ui.reset_state()
+    from unittest.mock import patch as _patch
+    with _patch.object(main, "load_notion_config", return_value=None):
+        r = web_ui.notion_stats()
+    check("웹 참여율: 노션 설정 없으면 사유", r.get("ok") is False and "노션" in r.get("error", ""), str(r))
+    with (_patch.object(main, "load_notion_config", return_value={"token": "t", "db_id": "d", "column": "메인.엽"}),
+          _patch.object(main, "notion_participation", return_value=res)):
+        r = web_ui.notion_stats(refresh=True)
+    check("웹 참여율: 계산 결과 전달", r.get("ok") and r.get("target") == 3 and len(r.get("columns") or []) == 2, str(r))
+    html = web_ui.PAGE_HTML
+    check("웹 화면: [📊 계정별 참여율] 버튼과 칩 그리드", 'id="btnNotionStats"' in html and 'id="notionStats"' in html
+          and "rate-chip" in html and "📊 계정별 참여율" in html)
+    web_ui.reset_state()
+
+
+def test_extra_wiring():
+    """새 옵션·보존 목록 배선 확인 — 자동 업데이트가 사용자 파일을 덮어쓰지 않게."""
+    print("[21/21] 배선 — .gitignore·업데이트 보존 목록·README 한 줄")
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    check(".gitignore: credentials.dat 등록", "credentials.dat" in gitignore.splitlines())
+    updater = ROOT / "updater.py"
+    check("업데이트: updater.py 존재", updater.is_file())
+    if updater.is_file():
+        text = updater.read_text(encoding="utf-8")
+        for name in ("credentials.dat", "accounts.txt", "notion_secret.json", "config.json",
+                     "kakao_state.json", "kakao_winners.json", "kakao_profile", "logs"):
+            check(f"업데이트 보존 목록: {name}", name in text)
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for word in ("--auto-login", "credentials.dat", "계정별 참여율", "wish_diag"):
+        check(f"README: {word} 안내", word in readme)
+
+
 if __name__ == "__main__":
     test_filter()
     test_apply_flow()
@@ -3874,6 +4007,8 @@ if __name__ == "__main__":
     test_winners_overview()
     test_wish_diagnostics()
     test_auto_login()
+    test_notion_stats()
+    test_extra_wiring()
     cleanup()
     print()
     if FAILS:

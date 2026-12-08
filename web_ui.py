@@ -881,6 +881,22 @@ def logout_kakao() -> dict:
             "error": None if res.get("ok") else res.get("detail")}
 
 
+def notion_stats(refresh: bool = False) -> dict:
+    """📊 계정별 참여율 — 노션 계정 열별 체크율(%)만 돌려준다(30초 캐시, 실패는 캐시 안 함)."""
+    cfg = main.load_notion_config()
+    if not cfg:
+        return {"ok": False, "error": "노션 설정이 없습니다 — ⚙ 설정 변경에서 먼저 저장해 주세요."}
+    try:
+        res = main.notion_participation_cached(cfg, max_age=0 if refresh else None)
+    except Exception as exc:
+        res = {"ok": False, "error": f"노션 조회 실패: {type(exc).__name__}: {str(exc)[:120]}"}
+    if res.get("ok"):
+        add_line(f"[참여율] {main.stats_line(res)}")
+    else:
+        add_line(f"[참여율] {res.get('error')}")
+    return res
+
+
 # ---------------------------------------------------------------------------
 # 3-A2. 자동 로그인 — 한 번 누르면 아이디·비밀번호로 로그인하고 세션을 저장한다
 #   · 비밀번호는 화면·로그·응답 어디에도 남기지 않고 main.run_auto_login 으로만 넘긴다.
@@ -1603,6 +1619,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             self._json(wish_status(since))
+        elif path == "/api/notion-stats":
+            refresh = (urllib.parse.parse_qs(parsed.query).get("refresh") or [""])[0] in ("1", "true", "yes")
+            self._json(notion_stats(refresh))
         elif path == "/favicon.ico":
             self._send(204, b"", "image/x-icon")
         else:
@@ -1655,6 +1674,8 @@ class Handler(BaseHTTPRequestHandler):
                                       payload.get("confirm_text") or ""))
         elif path == "/api/check-login":
             self._json({"ok": True, **check_login()})
+        elif path == "/api/notion-stats":
+            self._json(notion_stats(bool(payload.get("refresh"))))
         elif path == "/api/auto-login":
             self._json(start_auto_login(payload.get("login_id") or "",
                                         payload.get("password") or "",
@@ -1838,6 +1859,14 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .acct-row .who{word-break:break-all;font-size:14px}
   .acct-row .acct-actions{display:flex;gap:6px;flex:0 0 auto}
   .acct-row .btn{padding:6px 10px;font-size:13px}
+  /* 계정별 참여율 — 퍼센트만 한눈에 보는 작은 칩 그리드 */
+  .rate-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .rate-chip{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;
+        font-size:12.5px;font-weight:600;border:1px solid var(--line);background:#f6f7f9;color:#3b4252}
+  .rate-chip.ok{background:#e8f6ee;border-color:#b9e3c9;color:#1b7a43}
+  .rate-chip.mid{background:#fff6e3;border-color:#f0d9a4;color:#8a6400}
+  .rate-chip.low{background:#fdeaea;border-color:#f2c2c2;color:#a52525}
+  .rate-chip.none{background:#f1f2f4;border-color:#e1e3e8;color:#6b7280}
   footer{color:var(--muted);font-size:12px;text-align:center;margin-top:22px}
   @media (max-width:640px){.wrap{padding:16px 12px 48px}h1{font-size:18px}.card{padding:14px}}
 </style>
@@ -1893,6 +1922,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
       </label>
     </div>
     <p class="hint" id="columnHint">노션 토큰·DB ID 는 <b>한 번 저장하면 다시 묻지 않습니다.</b> 이번 실행에서 <b>어느 담당자 열에 기록할지</b>만 고르면 됩니다. 고른 열은 다음 실행의 기본값으로 기억됩니다. <b>카카오 로그인 계정 이름(닉네임)과 비슷한 담당자 열은 자동으로 골라집니다.</b></p>
+    <div class="row">
+      <button class="btn" id="btnNotionStats" type="button">📊 계정별 참여율</button>
+      <span class="muted" id="statsNote">진행 중 행 기준 · 누를 때마다 새로 조회</span>
+    </div>
+    <div class="rate-chips" id="notionStats" style="display:none"></div>
     <div class="banner" id="columnBanner"></div>
     <details class="admin" id="notionAdmin">
       <summary>⚙ 설정 변경 (토큰·DB ID — 처음 한 번만 / 거의 쓸 일 없음)</summary>
@@ -2643,6 +2677,36 @@ async function refreshStatus(){
   renderAlarm();     /* 크롬 알림 허용 상태는 브라우저 설정에서 바뀔 수 있어 주기적으로 다시 그린다 */
 }
 
+/* ── 계정별 참여율 — 퍼센트 칩만 한눈에 ──────────────── */
+async function toggleNotionStats(){
+  const box = $("notionStats");
+  if(box.dataset.open === "1"){        /* 다시 누르면 접기 */
+    box.style.display = "none";
+    box.dataset.open = "0";
+    return;
+  }
+  box.style.display = "flex";
+  box.dataset.open = "1";
+  box.innerHTML = '<span class="rate-chip none">조회 중…</span>';
+  $("statsNote").textContent = "노션에서 읽는 중…";
+  let r;
+  try{ r = await api("/api/notion-stats", { refresh: true }); }
+  catch(e){ r = { ok: false, error: "노션 조회 실패: 조종판과의 연결을 확인해 주세요." }; }
+  if(!r || !r.ok){
+    box.innerHTML = '<span class="rate-chip low">' + esc((r && r.error) || "노션 조회 실패") + '</span>';
+    $("statsNote").textContent = "조회 실패";
+    return;
+  }
+  const cls = p => (p === null || p === undefined) ? "none" : (p >= 90 ? "ok" : (p >= 70 ? "mid" : "low"));
+  const chips = (r.columns || []).map(c =>
+    `<span class="rate-chip ${cls(c.pct)}" title="${esc(c.name + " · " + (c.checked ?? 0) + "/" + (c.total ?? 0))}">`
+    + `${esc(c.name)} ${c.pct === null || c.pct === undefined ? "–" : c.pct + "%"}</span>`).join("");
+  box.innerHTML = chips || '<span class="rate-chip none">계정 열이 없습니다</span>';
+  $("statsNote").textContent = "대상 " + r.target + "행"
+    + (r.excluded_deadline ? " · 마감 지난 " + r.excluded_deadline + "행 제외" : "")
+    + (r.deadline ? "" : " · 마감일 열 없음");
+}
+
 /* ── 미리보기 ────────────────────────────────────────── */
 async function loadPreview(){
   if(busy) return;
@@ -2957,6 +3021,7 @@ $("btnCheckLogin").onclick = async () => {
   banner($("runBanner"), "로그인 상태: " + (r.detail || r.state), r.state === "ok" ? "info" : "err");
   refreshStatus();
 };
+$("btnNotionStats").onclick = toggleNotionStats;
 $("btnAutoLogin").onclick = openAutoModal;
 $("btnAutoClose").onclick = closeAutoModal;
 $("btnAutoRun").onclick = runAutoLogin;
