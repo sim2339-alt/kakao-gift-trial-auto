@@ -1638,7 +1638,7 @@ def _run_batch(accounts: list, payload: dict) -> None:
     try:
         add_line(f"[일괄] 저장된 암호 계정 {len(accounts)}개 — 로그인 → 참여 → 로그아웃을 차례로 시작합니다.")
         if log_dir is not None:
-            add_line(f"[일괄] 계정별 로그: {log_dir.relative_to(ROOT)}\\<번호>_<계정>.txt")
+            add_line(f"[일괄] 계정별 로그: {log_dir.relative_to(ROOT)} 폴더 (01_계정.txt 형식)")
         # 자동 로그인은 기존 세션을 재사용하므로 첫 계정도 새로운 세션에서 시작한다.
         state_file = Path(main.STATE_FILE)
         profile_dir = Path(main.PROFILE_DIR)
