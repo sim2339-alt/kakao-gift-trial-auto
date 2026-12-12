@@ -1491,6 +1491,43 @@ def preview(mode: str = "notion", limit=main.LIMIT_DEFAULT, column: str | None =
     }
 
 
+def preview_delete(campaign_ids) -> dict:
+    """미리보기에서 고른 상품을 로컬 제외 목록에 저장하고 노션 행을 archived 처리한다."""
+    empty = {"ok": False, "campaign_ids": [], "excluded_added": 0, "notion_archived": 0,
+             "notion_failed": 0, "notion_skipped": False}
+    try:
+        ids, seen = [], set()
+        for x in campaign_ids if isinstance(campaign_ids, list) else []:
+            cid = str(x).strip() if x is not None else ""
+            if cid and cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+        if not ids:
+            return {**empty, "message": "선택한 항목이 없습니다."}
+        added = main.add_excluded_campaign_ids(ids)
+        cfg = main.load_notion_config()
+        archived = failed = 0
+        skipped = not cfg
+        if cfg:
+            res = main.archive_notion_rows_by_campaign_ids(cfg, ids)
+            archived = int(res.get("archived") or 0)
+            failed = int(res.get("failed") or 0)
+            if not res.get("ok") and res.get("error"):
+                failed = max(failed, 1)
+        msg = f"선택한 {len(ids)}건을 제외 목록에 저장했습니다."
+        if skipped:
+            msg += " 노션 연동이 없어 노션은 건드리지 않았습니다."
+        else:
+            msg += f" 노션 {archived}건 삭제."
+            if failed:
+                msg += f" 노션 {failed}건 실패(나중에 다시 시도)."
+        return {"ok": True, "campaign_ids": ids, "excluded_added": added,
+                "notion_archived": archived, "notion_failed": failed,
+                "notion_skipped": skipped, "message": msg}
+    except Exception as exc:
+        return {**empty, "message": f"삭제 중 오류: {type(exc).__name__}: {str(exc)[:80]}"}
+
+
 # ---------------------------------------------------------------------------
 # 3. 실행 · 중단 · 로그인 창
 # ---------------------------------------------------------------------------
@@ -2137,6 +2174,8 @@ class Handler(BaseHTTPRequestHandler):
                                sort=payload.get("sort") or "popular",
                                include_unknown=bool(payload.get("include_unknown")),
                                notion_all=bool(payload.get("notion_all"))))
+        elif path == "/api/preview-delete":
+            self._json(preview_delete(payload.get("campaign_ids") or []))
         elif path == "/api/start":
             self._json(start_job(payload))
         elif path == "/api/batch-start":
@@ -2313,6 +2352,19 @@ PAGE_HTML = r"""<!DOCTYPE html>
   tbody tr:hover{background:rgba(127,127,127,.06)}
   .tbl-wrap{max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:12px}
   .tbl-wrap.empty{display:none}
+  /* 미리보기 썸네일 그리드 — PC 5열 / 좁은 화면 3열, 눌러서 체크 */
+  .pv-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:10px;max-height:620px;overflow:auto;padding:2px}
+  @media (max-width:900px){.pv-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  .pv-card{position:relative;border:1px solid var(--line);border-radius:12px;background:var(--card);padding:0;text-align:left;font:inherit;color:var(--text);cursor:pointer;overflow:hidden;transition:.12s}
+  .pv-thumb{display:block;position:relative;padding-top:100%;background:var(--bg)}
+  .pv-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+  .pv-ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:11.5px;color:var(--muted);text-align:center;padding:6px}
+  .pv-title{font-size:12.5px;line-height:1.35;padding:7px 8px 9px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.7em;word-break:break-all}
+  .pv-mark{position:absolute;top:6px;right:6px;width:22px;height:22px;border-radius:999px;background:rgba(16,24,40,.5);color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center;font-weight:700}
+  .pv-card.on{border-color:#e5484d;box-shadow:inset 0 0 0 2px #e5484d}
+  .pv-card.on .pv-thumb img,.pv-card.on .pv-thumb .pv-ph{opacity:.35}
+  .pv-card.on .pv-title{opacity:.45}
+  .pv-card.on .pv-mark{background:#e5484d}
   .muted{color:var(--muted)}
   .summary{font-size:13.5px;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:11px 13px;margin:10px 0 0}
   .summary b{font-weight:700}
@@ -2602,15 +2654,13 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <span class="muted" id="previewState">아직 불러오지 않았습니다.</span>
     </div>
     <div class="summary" id="previewSummary" style="display:none"></div>
-    <div class="tbl-wrap empty" id="tblWrap">
-      <table>
-        <thead><tr>
-          <th class="num">#</th><th>상품명</th><th>브랜드</th>
-          <th class="num">신청/모집</th><th class="num">마감</th><th>카테고리</th>
-        </tr></thead>
-        <tbody id="tblBody"></tbody>
-      </table>
+    <div class="row" id="pvBar" style="display:none;margin-top:10px">
+      <button class="btn" id="btnPvDelete" disabled>🗑️ 선택한 0건 삭제</button>
+      <button class="btn" id="btnPvClear">선택 해제</button>
+      <span class="muted" id="pvNote" aria-live="polite"></span>
     </div>
+    <div class="pv-grid" id="pvGrid"></div>
+    <p class="hint" id="pvEmpty" style="display:none">표시할 후보가 없습니다.</p>
   </section>
 
   <footer>이 화면은 이 PC 안에서만 열립니다 · 외부 전송 없음 · <span id="foot">표준 라이브러리만 사용</span></footer>
@@ -3550,26 +3600,96 @@ async function loadPreview(){
     });
     if(!r.ok){ $("previewState").textContent = "불러오지 못했습니다."; banner($("runBanner"), r.error, "err"); return; }
     banner($("runBanner"), "");
-    $("previewState").textContent = limitVal() === 0
-      ? `대상 ${r.total}건 전체 표시`
-      : `대상 ${r.total}건 중 ${r.items.length}건 표시`;
-    const sum = $("previewSummary");
-    sum.style.display = "block";
-    sum.innerHTML = esc(r.summary);
-    const body = $("tblBody");
-    body.innerHTML = r.items.map((it, i) => `<tr>
-      <td class="num">${i+1}</td>
-      <td><a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.title)}</a></td>
-      <td>${esc(it.brand)}</td>
-      <td class="num">${Number(it.applicationCount).toLocaleString()} / ${it.recruitmentCount}</td>
-      <td class="num">${it.remainingDays == null ? "-" : it.remainingDays + "일"}</td>
-      <td class="muted">${esc(it.category)}</td></tr>`).join("");
-    $("tblWrap").className = "tbl-wrap";
+    previewItems = r.items || [];
+    previewTotal = r.total || 0;
+    previewSummaryText = r.summary || "";
+    pvPicked.clear();
+    pvShowHeader();
+    pvRender();
   } finally {
     busy = false;
     $("btnPreview").disabled = false;
   }
 }
+
+/* ── 미리보기 썸네일 그리드 · 선택 삭제 ───────────────── */
+let previewItems = [];
+let previewTotal = 0;
+let previewSummaryText = "";
+const pvPicked = new Set();
+
+function pvShowHeader(){
+  $("previewState").textContent = limitVal() === 0
+    ? `대상 ${previewTotal}건 전체 표시`
+    : `대상 ${previewTotal}건 중 ${previewItems.length}건 표시`;
+  const sum = $("previewSummary");
+  sum.style.display = "block";
+  sum.innerHTML = esc(previewSummaryText);
+}
+function pvRender(){
+  const grid = $("pvGrid");
+  grid.innerHTML = previewItems.map(it => {
+    const on = pvPicked.has(it.campaignId);
+    const src = String(it.imageUrl || "").trim();
+    const img = src ? `<img src="${esc(src)}" alt="" loading="lazy">` : "";
+    return `<button type="button" class="pv-card${on ? " on" : ""}" data-cid="${esc(it.campaignId)}" title="${esc(it.title)}">`
+      + `<span class="pv-thumb"><span class="pv-ph">이미지 없음</span>${img}</span>`
+      + `<span class="pv-title">${esc(it.title)}</span>`
+      + `<span class="pv-mark">✓</span></button>`;
+  }).join("");
+  grid.querySelectorAll("img").forEach(im => {
+    const drop = () => im.remove();
+    im.addEventListener("error", drop);
+    if(im.complete && im.naturalWidth === 0) drop();
+  });
+  $("pvBar").style.display = previewItems.length ? "flex" : "none";
+  const empty = $("pvEmpty");
+  empty.style.display = (!previewItems.length && previewSummaryText) ? "block" : "none";
+  pvUpdateBar();
+}
+function pvUpdateBar(){
+  const n = pvPicked.size;
+  $("btnPvDelete").textContent = `🗑️ 선택한 ${n}건 삭제`;
+  $("btnPvDelete").disabled = n === 0;
+  $("pvNote").textContent = n === 0 ? "카드를 눌러 빼고 싶은 상품만 체크하세요." : `${n}건 선택됨`;
+}
+async function pvDelete(){
+  const n = pvPicked.size;
+  if(busy || n === 0) return;
+  if(!confirm(`선택한 ${n}건을 목록과 노션에서 삭제할까요?`)) return;
+  busy = true;
+  $("btnPvDelete").disabled = true;
+  try{
+    const r = await api("/api/preview-delete", { campaign_ids: Array.from(pvPicked) });
+    if(!r.ok){ banner($("runBanner"), r.message || r.error || "삭제 실패", "err"); return; }
+    banner($("runBanner"), "");
+    const victim = new Set(r.campaign_ids || Array.from(pvPicked));
+    const before = previewItems.length;
+    previewItems = previewItems.filter(it => !victim.has(it.campaignId));
+    const removed = before - previewItems.length;
+    previewTotal = Math.max(0, previewTotal - removed);
+    previewSummaryText = previewSummaryText.replace(/→\s*신청 대상\s*\d+건\s*$/, `→ 신청 대상 ${previewTotal}건`);
+    pvPicked.clear();
+    pvShowHeader();
+    pvRender();
+    $("pvNote").textContent = r.message || "";
+  } catch(e){
+    banner($("runBanner"), "삭제 중 오류가 났습니다.", "err");
+  } finally {
+    busy = false;
+    $("btnPvDelete").disabled = pvPicked.size === 0;
+  }
+}
+$("pvGrid").addEventListener("click", (e) => {
+  const card = e.target.closest(".pv-card");
+  if(!card) return;
+  const cid = card.dataset.cid;
+  if(pvPicked.has(cid)) pvPicked.delete(cid); else pvPicked.add(cid);
+  card.classList.toggle("on", pvPicked.has(cid));
+  pvUpdateBar();
+});
+$("btnPvDelete").onclick = pvDelete;
+$("btnPvClear").onclick = () => { pvPicked.clear(); pvRender(); };
 
 /* ── 실행 ───────────────────────────────────────────── */
 async function startRun(){

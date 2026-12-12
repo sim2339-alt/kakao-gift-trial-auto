@@ -3610,7 +3610,7 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.6.0", main.APP_VERSION == web_ui.APP_VERSION == "3.6.0")
+    check("버전: main.py와 web_ui.py 모두 3.6.1", main.APP_VERSION == web_ui.APP_VERSION == "3.6.1")
 
 
 
@@ -3675,7 +3675,7 @@ def test_wish_diagnostics():
     dumps = list((ROOT / "logs").glob("wish_diag_*.txt"))
     before = {p.name for p in dumps}
 
-    check("버전 줄: v3.6.0 와 커밋(또는 ZIP 표기)",
+    check("버전 줄: v3.6.1 와 커밋(또는 ZIP 표기)",
           bool(re.match(r"^\[버전\] v" + re.escape(main.APP_VERSION) + r" \(.+\)$", main.version_text())),
           main.version_text())
     with TemporaryDirectory() as _ver_tmp:
@@ -4327,6 +4327,129 @@ def test_v35_ui():
           or "verify_status == 200" in Path(main.__file__).read_text(encoding="utf-8"))
 
 
+def _js_syntax_ok(script: str):
+    """<script> 문법 검사 — quickjs 가 있으면 그걸로, 없으면 esprima, 둘 다 없으면 None(판단 불가).
+
+    esprima 4 는 ES2020 의 ?? · ?. 을 모르므로 그 오류는 '판단 불가'(None)로 돌려준다.
+    """
+    try:
+        import quickjs
+    except ImportError:
+        quickjs = None
+    if quickjs is not None:
+        try:
+            quickjs.Context().eval("new Function(" + json.dumps(script) + ")")
+            return True
+        except Exception as exc:      # 컴파일 오류는 SyntaxError 로 온다
+            return "SyntaxError" not in f"{exc}"
+    try:
+        import esprima
+    except ImportError:
+        return None
+    try:
+        esprima.parseScript(script)
+        return True
+    except Exception as exc:
+        text = str(exc)
+        if "??" in text or "?." in text:
+            return None
+        return False
+
+
+def test_v361_preview_delete():
+    """v3.6.1 — 썸네일 그리드 미리보기 · 선택 삭제(제외 목록 + 노션 archived)."""
+    print("[v3.6.1] 미리보기 썸네일 그리드 · 선택 삭제")
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import web_ui
+
+    check("v3.6.1: 버전", main.APP_VERSION == "3.6.1")
+    check("v3.6.1: candidate_row 에 imageUrl(공백 제거)",
+          main.candidate_row({"campaignId": "c1", "campaignTitle": "t",
+                              "imageUrl": " http://x/y.jpg "})["imageUrl"] == "http://x/y.jpg")
+    with TemporaryDirectory() as td:
+        ex_file = str(Path(td) / "sub" / "excluded.json")
+        with patch.object(main, "EXCLUDED_FILE", ex_file):
+            check("v3.6.1: 제외 목록 처음엔 빈 set", main.load_excluded_campaign_ids() == set())
+            check("v3.6.1: 제외 추가 2건(중복·공백 무시)",
+                  main.add_excluded_campaign_ids(["a", "b", "a", " "]) == 2)
+            check("v3.6.1: 제외 추가 1건(기존과 합집합)", main.add_excluded_campaign_ids(["b", "c"]) == 1)
+            check("v3.6.1: 제외 목록 로드", main.load_excluded_campaign_ids() == {"a", "b", "c"})
+            Path(ex_file).write_text("[\"z\"]", encoding="utf-8")
+            check("v3.6.1: 리스트만 있는 파일도 읽음", main.load_excluded_campaign_ids() == {"z"})
+            Path(ex_file).write_text("{깨짐", encoding="utf-8")
+            check("v3.6.1: 깨진 파일은 빈 set", main.load_excluded_campaign_ids() == set())
+            main.add_excluded_campaign_ids(["a", "b", "c"])
+
+            flt = main.load_filter()
+            items = [{"campaignId": cid, "campaignTitle": f"상품{cid}"} for cid in ("a", "d")]
+            passed, held, denied = main.build_candidates(items, flt, "popular", None, include_unknown=True)
+            ids = {i["campaignId"] for i in passed + held}
+            check("v3.6.1: build_candidates 가 제외 id 를 뺌", "a" not in ids and "d" in ids and denied >= 1)
+
+            rows = [{"page_id": "p1", "campaignId": "a", "title": "A", "mark": ""},
+                    {"page_id": "p2", "campaignId": "d", "title": "D", "mark": ""}]
+            targets, _held, stat = main.select_notion_targets(rows, items, applied=set(), flt=None,
+                                                              include_unknown=True)
+            check("v3.6.1: select_notion_targets 가 제외 행을 뺌",
+                  [t["campaignId"] for t in targets] == ["d"] and stat["excluded"] >= 1)
+
+        cfg = {"token": "TOKEN", "db_id": "DBID", "column": "메인.엽"}
+        calls = []
+
+        def make_transport(patch_status):
+            def tr(method, path, payload, token):
+                calls.append((method, path, payload))
+                if method == "POST" and path == "/databases/DBID/query":
+                    return 200, {"results": [{"id": "page-1", "properties": {
+                        "링크": {"type": "url", "url": "https://gift.kakao.com/giftbox/trial-campaign/c1"},
+                        "상품명·브랜드": {"type": "title", "title": [{"plain_text": "상품1"}]},
+                        "메인.엽": {"type": "rich_text", "rich_text": []}}}], "has_more": False}, ""
+                if method == "PATCH" and path == "/pages/page-1":
+                    return patch_status, {}, ""
+                return 404, {}, ""
+            return tr
+        res = main.archive_notion_rows_by_campaign_ids(cfg, ["c1", "zz"], transport=make_transport(200))
+        patches = [c for c in calls if c[0] == "PATCH"]
+        check("v3.6.1: 노션 archive 결과", res["ok"] is True and res["archived"] == 1
+              and res["not_found"] == 1 and res["failed"] == 0)
+        check("v3.6.1: PATCH payload 는 {archived: True}",
+              len(patches) == 1 and patches[0][1] == "/pages/page-1" and patches[0][2] == {"archived": True})
+        res = main.archive_notion_rows_by_campaign_ids(cfg, ["c1"], transport=make_transport(400))
+        check("v3.6.1: PATCH 실패 → failed 1, ok False", res["failed"] == 1 and res["ok"] is False)
+
+        # web_ui
+        html = web_ui.PAGE_HTML
+        for needle in ('id="pvGrid"', 'id="btnPvDelete"', 'id="btnPvClear"', 'id="pvNote"', 'id="btnPreview"'):
+            check(f"v3.6.1: 화면에 {needle}", needle in html)
+        check("v3.6.1: 5열 그리드 CSS", "repeat(5,minmax(0,1fr))" in html)
+        m = re.search(r"@media \(max-width:900px\)\{\.pv-grid\{grid-template-columns:repeat\(3,minmax\(0,1fr\)\)\}\}", html)
+        check("v3.6.1: 900px 이하 3열 CSS", m is not None)
+        check("v3.6.1: 미리보기 표(tblBody) 제거", 'id="tblBody"' not in html)
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+        script = max(scripts, key=len) if scripts else ""
+        ok_js = _js_syntax_ok(script)
+        balanced = (script.count("(") == script.count(")") and script.count("{") == script.count("}")
+                    and script.count("[") == script.count("]") and script.count("`") % 2 == 0)
+        check("v3.6.1: <script> 문법·균형", bool(script) and balanced and ok_js is not False)
+
+        with (patch.object(main, "EXCLUDED_FILE", str(Path(td) / "pd.json")),
+              patch.object(main, "load_notion_config", return_value=cfg),
+              patch.object(main, "archive_notion_rows_by_campaign_ids",
+                           return_value={"ok": True, "archived": 2, "not_found": 0, "failed": 0, "error": ""})):
+            r = web_ui.preview_delete(["x", "y", "x", " "])
+            check("v3.6.1: preview_delete 정상", r["ok"] is True and r["excluded_added"] == 2
+                  and r["notion_archived"] == 2 and r["campaign_ids"] == ["x", "y"] and "2건" in r["message"])
+            check("v3.6.1: preview_delete 빈 목록", web_ui.preview_delete([])["ok"] is False)
+        with (patch.object(main, "EXCLUDED_FILE", str(Path(td) / "pd2.json")),
+              patch.object(main, "load_notion_config", return_value=None)):
+            r = web_ui.preview_delete(["q"])
+            check("v3.6.1: preview_delete 노션 없음", r["ok"] is True and r["notion_archived"] == 0
+                  and r["notion_skipped"] is True)
+    src = Path(web_ui.__file__).read_text(encoding="utf-8")
+    check("v3.6.1: do_POST 에 /api/preview-delete", '"/api/preview-delete"' in src)
+
+
 def test_extra_wiring():
     """새 옵션·보존 목록 배선 확인 — 자동 업데이트가 사용자 파일을 덮어쓰지 않게."""
     print("[21/21] 배선 — .gitignore·업데이트 보존 목록·README 한 줄")
@@ -4601,6 +4724,7 @@ if __name__ == "__main__":
     test_v34_ui()
     test_v35_ui()
     test_v36_log_once()
+    test_v361_preview_delete()
     test_extra_wiring()
     cleanup()
     print()

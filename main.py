@@ -52,7 +52,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.6.0"
+APP_VERSION = "3.6.1"
 # 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
 # ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
 BUILD_COMMIT_ENV = "KGT_COMMIT"
@@ -659,6 +659,7 @@ def candidate_row(item: dict) -> dict:
         "remainingDays": item.get("remainingDays"),
         "category": category_label(item),
         "url": DETAIL_PAGE.format(cid=cid),
+        "imageUrl": (item.get("imageUrl") or "").strip(),
     }
 
 
@@ -666,9 +667,13 @@ def build_candidates(items: list, flt: dict, sort_mode: str, exclude_ids: set | 
                      include_unknown: bool = False) -> tuple:
     """(신청 후보, 보류 후보, 제외 건수) 반환."""
     passed, held, denied = [], [], 0
+    local_excluded = load_excluded_campaign_ids()
     for item in items:
         decision, reason = classify(item, flt)
         if decision == "deny":
+            denied += 1
+            continue
+        if item.get("campaignId") in local_excluded:
             denied += 1
             continue
         if exclude_ids and item.get("campaignId") in exclude_ids:
@@ -1094,6 +1099,73 @@ def notion_record(cfg: dict, item: dict, transport=None, now: datetime | None = 
         return {"status": "failed", "detail": f"{type(exc).__name__}: {str(exc)[:80]}"}
 
 
+def load_excluded_campaign_ids(path: str | None = None) -> set:
+    """미리보기에서 사용자가 뺀 campaignId 집합. 파일 없음·깨짐이면 빈 set."""
+    try:
+        data = json.loads(Path(path or EXCLUDED_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    if isinstance(data, dict):
+        data = data.get("campaign_ids")
+    if not isinstance(data, list):
+        return set()
+    return {str(x).strip() for x in data if isinstance(x, (str, int)) and str(x).strip()}
+
+
+def add_excluded_campaign_ids(ids, path: str | None = None) -> int:
+    """제외 목록에 합집합으로 추가하고 새로 늘어난 개수를 돌려준다(실패 시 0)."""
+    new = {str(x).strip() for x in (ids or []) if x is not None and str(x).strip()}
+    if not new:
+        return 0
+    try:
+        target = Path(path or EXCLUDED_FILE)
+        current = load_excluded_campaign_ids(str(target))
+        added = len(new - current)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"campaign_ids": sorted(current | new)}, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+        return added
+    except Exception as exc:
+        print(f"[경고] 제외 목록 저장 실패({type(exc).__name__}: {str(exc)[:80]})")
+        return 0
+
+
+def archive_notion_rows_by_campaign_ids(cfg: dict, campaign_ids, transport=None) -> dict:
+    """노션 DB 에서 campaignId 가 일치하는 행을 archived=True 로 보낸다(휴지통 이동).
+
+    반환: {"ok": bool, "archived": N, "not_found": M, "failed": K, "error": ""}
+      · not_found = 요청한 campaignId 중 노션 DB 에 행이 없던 개수
+      · ok = 조회 성공 + 실패 0건
+    """
+    tr = transport or _notion_http
+    wanted = {str(x).strip() for x in (campaign_ids or []) if x is not None and str(x).strip()}
+    if not wanted:
+        return {"ok": True, "archived": 0, "not_found": 0, "failed": 0, "error": ""}
+    rows = notion_rows(cfg, tr)
+    if rows is None:
+        return {"ok": False, "archived": 0, "not_found": len(wanted), "failed": 0,
+                "error": "노션 DB 조회 실패"}
+    archived = failed = 0
+    matched = set()
+    for row in rows:
+        cid = (row.get("campaignId") or "").strip()
+        if cid not in wanted:
+            continue
+        matched.add(cid)
+        page_id = row.get("page_id")
+        if not page_id:
+            failed += 1
+            continue
+        status, data, err = tr("PATCH", f"/pages/{page_id}", {"archived": True}, cfg["token"])
+        if status == 200:
+            archived += 1
+        else:
+            failed += 1
+            print(f"[경고] 노션 행 삭제 실패({_notion_err(data, status, err)})")
+    return {"ok": failed == 0, "archived": archived, "not_found": len(wanted - matched),
+            "failed": failed, "error": ""}
+
+
 def notion_rows(cfg: dict, transport=None) -> list | None:
     """노션 DB 전체 행을 읽어 [{"page_id", "campaignId", "title", "mark"}] 로 돌려준다.
 
@@ -1373,12 +1445,16 @@ def select_notion_targets(rows: list, live_items: list, applied: set | None = No
             live[cid] = item
     stat = {"rows": len(rows or []), "no_link": 0, "checked": 0, "pending": 0,
             "dup": 0, "live": 0, "ended": 0, "applied": 0, "applied_checked": applied is not None,
-            "deny": 0, "hold": 0, "targets": 0}
+            "deny": 0, "hold": 0, "targets": 0, "excluded": 0}
+    local_excluded = load_excluded_campaign_ids()
     picked, held, seen = [], [], set()
     for row in rows or []:
         cid = (row.get("campaignId") or "").strip()
         if not cid:
             stat["no_link"] += 1
+            continue
+        if cid in local_excluded:
+            stat["excluded"] = stat.get("excluded", 0) + 1
             continue
         if (row.get("mark") or "").strip():
             stat["checked"] += 1
@@ -2511,6 +2587,7 @@ def accounts_login_ids(path: str | Path | None = None) -> list[str]:
 
 
 SETTINGS_FILE = "state/settings.json"
+EXCLUDED_FILE = "state/excluded_campaigns.json"
 ACCOUNT_MAP_FILE = "state/notion_account_map.json"
 SESSION_ACCOUNT_FILE = "state/session_account.json"
 _LOCAL_STATE_LOCK = threading.RLock()
