@@ -3610,7 +3610,7 @@ def test_winners_overview():
     check("로그인 선택 팝업: 닉네임만 표시하고 2열 배치",
           "a.label || a.account" in picker and "esc(it.label)" in modal and "esc(it.id)" in modal
           and '" · "' not in modal and "grid-template-columns:repeat(2" in html and "acct-grid" in html)
-    check("버전: main.py와 web_ui.py 모두 3.6.1", main.APP_VERSION == web_ui.APP_VERSION == "3.6.1")
+    check("버전: main.py와 web_ui.py 모두 3.6.2", main.APP_VERSION == web_ui.APP_VERSION == "3.6.2")
 
 
 
@@ -4249,9 +4249,9 @@ def test_v35_ui():
             main.reset_stop()
             check("v3.5: 아무 계정도 체크하지 않으면 시작 거부",
                   web_ui.start_batch({"accounts": []}).get("ok") is False)
-            check("v3.5: 목록 밖·암호 없는 계정은 대상이 아님",
+            check("v3.6.2: 목록 밖·암호 없는 계정은 대상이 아니고, 클릭한 순서는 그대로",
                   web_ui._payload_accounts({"accounts": ["c", "zz"]})[0] == []
-                  and web_ui._payload_accounts({"accounts": ["b", "a"]})[0] == ["a", "b"])
+                  and web_ui._payload_accounts({"accounts": ["b", "a"]})[0] == ["b", "a"])
             check("v3.5: 목록이 없으면 저장된 설정을 따름",
                   web_ui._payload_accounts({})[0] == ["a"])   # b 는 위에서 제외됨
             web_ui.reset_state()
@@ -4270,7 +4270,11 @@ def test_v35_ui():
                                                'id="btnBatchStart"', "선택한 계정으로 참여 시작")))
     check("v3.5: 아이디 관리 모달에는 '참여' 체크박스 열이 없다",
           'data-pick' not in html.split('id="acctModal"', 1)[1].split("<script>", 1)[0])
-    check("v3.5: 계정 선택 체크박스는 모달 목록에만", html.count("data-pick") == 1, str(html.count("data-pick")))
+    batch_block = html.split('id="batchModal"', 1)[1].split("<!--", 1)[0]
+    batch_script = html.split("<script>", 1)[1]
+    check("v3.5: 계정 선택 체크박스는 모달 목록에만",
+          'data-pick' not in batch_block and batch_script.count("data-pick") == 2,
+          str(batch_script.count("data-pick")))
     script = html.split("<script>", 1)[1]
     check("v3.5: 배치 시작 요청에 체크한 계정 목록을 담는다",
           "accounts: picked" in script and '"/api/batch-start"' in script)
@@ -4363,7 +4367,7 @@ def test_v361_preview_delete():
     from unittest.mock import patch
     import web_ui
 
-    check("v3.6.1: 버전", main.APP_VERSION == "3.6.1")
+    check("v3.6.1 기능 유지: 버전 3.6.2", main.APP_VERSION == "3.6.2")
     check("v3.6.1: candidate_row 에 imageUrl(공백 제거)",
           main.candidate_row({"campaignId": "c1", "campaignTitle": "t",
                               "imageUrl": " http://x/y.jpg "})["imageUrl"] == "http://x/y.jpg")
@@ -4448,6 +4452,185 @@ def test_v361_preview_delete():
                   and r["notion_skipped"] is True)
     src = Path(web_ui.__file__).read_text(encoding="utf-8")
     check("v3.6.1: do_POST 에 /api/preview-delete", '"/api/preview-delete"' in src)
+
+
+def test_v362_features():
+    """v3.6.2 — 제외 목록 되돌리기 · 당첨 기록 후기 작성 체크 · 계정 클릭 순서 실행."""
+    print("[v3.6.2] 제외 목록 복원 · 후기 작성 체크 · 클릭 순서 실행")
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import web_ui
+
+    check("v3.6.2: 버전", main.APP_VERSION == web_ui.APP_VERSION == "3.6.2")
+
+    # 1) 미리보기 제외 목록 — 상품명 저장, 복원, 초기화(백업)
+    with TemporaryDirectory() as td:
+        ex = str(Path(td) / "state" / "excluded.json")
+        with patch.object(main, "EXCLUDED_FILE", ex):
+            check("v3.6.2 제외: 상품명·제외 시각과 함께 추가",
+                  main.add_excluded_campaign_ids(["a", "b"], details={"a": "상품A"}) == 2
+                  and main.load_excluded_details()["a"]["title"] == "상품A"
+                  and bool(main.load_excluded_details()["a"]["excluded_at"])
+                  and main.load_excluded_details()["b"]["title"] == "")
+            check("v3.6.2 제외: 리스트 형식 상품명도 받음·기존 title 유지",
+                  main.add_excluded_campaign_ids(["b"], details=[{"campaignId": "b", "title": "상품B"}]) == 0
+                  and main.load_excluded_details()["b"]["title"] == "상품B"
+                  and main.add_excluded_campaign_ids(["a"], details={"a": "다른이름"}) == 0
+                  and main.load_excluded_details()["a"]["title"] == "상품A")
+            data = web_ui.excluded_overview()
+            check("v3.6.2 제외: 목록 API",
+                  data["ok"] is True and data["count"] == 2
+                  and {item["campaignId"] for item in data["items"]} == {"a", "b"}
+                  and all(item["title"] for item in data["items"]), str(data))
+            check("v3.6.2 제외: 제외 시각 내림차순 정렬",
+                  [item["excluded_at"] for item in data["items"]]
+                  == sorted([item["excluded_at"] for item in data["items"]], reverse=True))
+            reply = web_ui.restore_excluded(["a", "없는id"])
+            check("v3.6.2 제외: 복원", reply["ok"] is True and reply["restored"] == 1
+                  and reply["count"] == 1 and main.load_excluded_campaign_ids() == {"b"}, str(reply))
+            check("v3.6.2 제외: 빈 선택 복원 거부", web_ui.restore_excluded([])["ok"] is False)
+            reply = web_ui.clear_excluded()
+            backup = Path(ex + ".bak")
+            check("v3.6.2 제외: 초기화 + 백업", reply["ok"] is True and reply["cleared"] == 1
+                  and reply["count"] == 0 and backup.is_file()
+                  and '"b"' in backup.read_text(encoding="utf-8"), str(reply))
+            check("v3.6.2 제외: 이미 빈 목록은 ok·0건",
+                  web_ui.clear_excluded()["ok"] is True and web_ui.clear_excluded()["cleared"] == 0)
+            Path(ex).write_text("{깨짐", encoding="utf-8")
+            broken = web_ui.excluded_overview()
+            check("v3.6.2 제외: 깨진 파일은 빈 목록 + 안내",
+                  broken["ok"] is True and broken["count"] == 0 and bool(broken["note"]), str(broken))
+            Path(ex).unlink()
+            missing = web_ui.excluded_overview()
+            check("v3.6.2 제외: 파일 없음도 빈 목록 + 안내",
+                  missing["ok"] is True and missing["count"] == 0 and bool(missing["note"]), str(missing))
+            check("v3.6.2 제외: 리스트 전용 파일도 읽음",
+                  (Path(ex).write_text('[\"only\"]', encoding="utf-8") or True)
+                  and main.load_excluded_campaign_ids() == {"only"}
+                  and web_ui.excluded_overview()["items"][0]["title"] == "")
+
+        with (patch.object(main, "EXCLUDED_FILE", str(Path(td) / "pd.json")),
+              patch.object(main, "load_notion_config", return_value=None)):
+            reply = web_ui.preview_delete(["x"], details=[{"campaignId": "x", "title": "상품X"}])
+            check("v3.6.2 제외: 삭제할 때 상품명 저장",
+                  reply["ok"] is True and main.load_excluded_details()["x"]["title"] == "상품X", str(reply))
+
+    # 2) 당첨 기록 — 후기 작성 여부
+    with TemporaryDirectory() as td:
+        path = Path(td) / "kakao_winners.json"
+        path.write_text(json.dumps({"winners": {
+            "h1": {"title": "상품1", "account": "가", "checked_at": "2026-12-13T10:00:00+09:00"},
+            "h2": {"title": "상품2", "account": "나", "checked_at": "2026-12-13T09:00:00+09:00"},
+        }}, ensure_ascii=False), encoding="utf-8")
+        with patch.object(main, "WINNER_STATE_FILE", path):
+            reply = main.set_winner_review("h1", True)
+            saved = json.loads(path.read_text(encoding="utf-8"))["winners"]["h1"]
+            check("v3.6.2 후기: 체크 저장(시각 포함)",
+                  reply["ok"] is True and reply["review_done"] is True
+                  and saved["review_done"] is True and bool(saved["review_done_at"]), str(reply))
+            check("v3.6.2 후기: 없는 항목은 저장 거부", main.set_winner_review("nope", True)["ok"] is False)
+            data = web_ui.winners_overview()
+            row = next((item for item in data["items"] if item["history_id"] == "h1"), {})
+            check("v3.6.2 후기: 목록 API 에 반영",
+                  row.get("review_done") is True and data["review_done_count"] == 1, str(row))
+            reply = main.set_winner_review("h1", False)
+            check("v3.6.2 후기: 해제",
+                  reply["review_done"] is False and reply["review_done_at"] == ""
+                  and json.loads(path.read_text(encoding="utf-8"))["winners"]["h1"]["review_done"] is False)
+            main.set_winner_review("h1", True)
+
+            # ③ 당첨 확인을 다시 돌아도 체크가 지워지지 않는다
+            winner_row = {"applyHistoryId": "h1", "applyStatus": "WIN", "campaignStatus": "SHIPPING",
+                          "campaignTitle": "상품1"}
+            with (patch.object(main, "LOG_DIR", Path(td) / "logs"),
+                  patch.object(main, "fetch_apply_history", return_value=([winner_row], "")),
+                  patch.object(main, "fetch_account", return_value={"nickname": "가", "masked_key": None}),
+                  patch.object(main, "_json_get", return_value=({"totalCount": 1}, "")),
+                  contextlib.redirect_stdout(io.StringIO())):
+                main.winner_check(object())
+            saved = json.loads(path.read_text(encoding="utf-8"))["winners"]["h1"]
+            check("v3.6.2 후기: 당첨 확인 재실행에도 체크 유지",
+                  saved["review_done"] is True and bool(saved["review_done_at"]), str(saved))
+
+            httpd = web_ui.make_server("127.0.0.1", 0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{httpd.server_address[1]}/api/winner-review"
+                request = urllib.request.Request(
+                    url, data=json.dumps({"history_id": "h2", "done": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    payload = json.load(response)
+                check("v3.6.2 후기: POST /api/winner-review 200",
+                      response.status == 200 and payload.get("ok") is True
+                      and payload.get("history_id") == "h2" and payload.get("review_done_count") == 2,
+                      str(payload)[:200])
+                bad = urllib.request.Request(
+                    url, data=json.dumps({"history_id": "nope", "done": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(bad, timeout=10) as response:
+                    check("v3.6.2 후기: 없는 항목은 ok=false 로 응답",
+                          json.load(response).get("ok") is False)
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{httpd.server_address[1]}/api/excluded", timeout=10) as response:
+                    check("v3.6.2 제외: GET /api/excluded 200",
+                          response.status == 200 and json.load(response)["ok"] is True)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+
+    # 3) 여러 계정 — 클릭한 순서대로 실행
+    rows = {"accounts": [{"account": name, "saved": True} for name in ("a", "b", "c")]}
+    with patch.object(web_ui, "read_accounts", return_value=rows):
+        check("v3.6.2 순서: 클릭 순서 그대로(중복 제거·목록 밖 제외)",
+              web_ui._payload_accounts({"accounts": ["c", "a"]})[0] == ["c", "a"]
+              and web_ui._payload_accounts({"accounts": ["b", "a", "b"]})[0] == ["b", "a"]
+              and web_ui._payload_accounts({"accounts": ["c", "zz"]})[0] == ["c"]
+              and web_ui._payload_accounts({"accounts": []})[0] == [],
+              str(web_ui._payload_accounts({"accounts": ["c", "a"]})[0]))
+
+    with TemporaryDirectory() as td:
+        with (patch.object(main, "SETTINGS_FILE", Path(td) / "settings.json"),
+              patch.object(main, "STATE_FILE", str(Path(td) / "session.json")),
+              patch.object(main, "PROFILE_DIR", str(Path(td) / "profile")),
+              patch.object(web_ui, "read_accounts", return_value=rows),
+              patch.object(web_ui, "_run_batch") as run_batch):
+            web_ui.reset_state()
+            main.reset_stop()
+            reply = web_ui.start_batch({"accounts": ["c", "a"], "gap_sec": 0})
+            job = web_ui.STATE["job"].get("thread")
+            if job is not None:
+                job.join(3)
+            check("v3.6.2 순서: 일괄 시작이 클릭 순서로 넘긴다",
+                  reply.get("ok") is True and reply.get("accounts") == ["c", "a"]
+                  and run_batch.call_count == 1 and run_batch.call_args[0][0] == ["c", "a"], str(reply))
+            web_ui.reset_state()
+            main.reset_stop()
+
+    # 4) 화면·배선
+    html = web_ui.PAGE_HTML
+    for needle in ('id="btnPvExcluded"', 'id="excludedModal"', 'id="excludedList"',
+                   'id="btnExcludedRestoreAll"', 'id="btnExcludedClear"', 'id="excludedList"'):
+        check(f"v3.6.2 화면: {needle}", needle in html)
+    check("v3.6.2 화면: 당첨 기록 후기 열·필터",
+          '<th>후기 작성</th>' in html and 'data-review=' in html
+          and 'id="winReviewOnly"' in html and "후기 작성 " in html)
+    check("v3.6.2 화면: 실행 순서 배지·안내",
+          'class="ord"' in html and 'id="batchOrderNote"' in html
+          and ".acct-row .ord{" in html and "실행 순서: " in html and "체크한 순서대로 번호" in html)
+    check("v3.6.2 화면: 미리보기 삭제가 상품명을 함께 보냄",
+          'campaignId: cid, title:' in html)
+    src = Path(web_ui.__file__).read_text(encoding="utf-8")
+    for route in ("/api/excluded", "/api/excluded-restore", "/api/excluded-clear", "/api/winner-review"):
+        check(f"v3.6.2 배선: {route}", f'"{route}"' in src)
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+    script = max(scripts, key=len) if scripts else ""
+    balanced = (script.count("(") == script.count(")") and script.count("{") == script.count("}")
+                and script.count("[") == script.count("]") and script.count("`") % 2 == 0)
+    check("v3.6.2: <script> 문법·균형", bool(script) and balanced and _js_syntax_ok(script) is not False)
 
 
 def test_extra_wiring():
@@ -4725,6 +4908,7 @@ if __name__ == "__main__":
     test_v35_ui()
     test_v36_log_once()
     test_v361_preview_delete()
+    test_v362_features()
     test_extra_wiring()
     cleanup()
     print()

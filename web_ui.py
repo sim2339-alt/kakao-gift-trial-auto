@@ -1491,7 +1491,7 @@ def preview(mode: str = "notion", limit=main.LIMIT_DEFAULT, column: str | None =
     }
 
 
-def preview_delete(campaign_ids) -> dict:
+def preview_delete(campaign_ids, details=None) -> dict:
     """미리보기에서 고른 상품을 로컬 제외 목록에 저장하고 노션 행을 archived 처리한다."""
     empty = {"ok": False, "campaign_ids": [], "excluded_added": 0, "notion_archived": 0,
              "notion_failed": 0, "notion_skipped": False}
@@ -1504,7 +1504,7 @@ def preview_delete(campaign_ids) -> dict:
                 ids.append(cid)
         if not ids:
             return {**empty, "message": "선택한 항목이 없습니다."}
-        added = main.add_excluded_campaign_ids(ids)
+        added = main.add_excluded_campaign_ids(ids, details=details)
         cfg = main.load_notion_config()
         archived = failed = 0
         skipped = not cfg
@@ -1526,6 +1526,58 @@ def preview_delete(campaign_ids) -> dict:
                 "notion_skipped": skipped, "message": msg}
     except Exception as exc:
         return {**empty, "message": f"삭제 중 오류: {type(exc).__name__}: {str(exc)[:80]}"}
+
+
+def excluded_overview() -> dict:
+    path = Path(main.EXCLUDED_FILE)
+    result = {"ok": True, "count": 0, "items": [], "path": str(path), "note": ""}
+    try:
+        ids, details = main._read_excluded_state(path)
+    except FileNotFoundError:
+        result["note"] = "제외한 상품이 아직 없습니다."
+        return result
+    except (OSError, ValueError):
+        result["note"] = "제외 목록 파일을 읽지 못했습니다."
+        return result
+
+    items = []
+    for cid in sorted(ids):
+        row = details.get(cid)
+        row = row if isinstance(row, dict) else {}
+        items.append({"campaignId": cid, "title": str(row.get("title") or ""),
+                      "excluded_at": str(row.get("excluded_at") or "")})
+    items.sort(key=lambda item: item["excluded_at"], reverse=True)
+    result.update(count=len(items), items=items)
+    return result
+
+
+def restore_excluded(campaign_ids) -> dict:
+    candidates = campaign_ids if isinstance(campaign_ids, list) else []
+    ids = list(dict.fromkeys(str(cid).strip() for cid in candidates
+                             if isinstance(cid, (str, int, float)) and str(cid).strip()))
+    with main._LOCAL_STATE_LOCK:
+        if not ids:
+            return {"ok": False, "restored": 0, "count": len(main.load_excluded_campaign_ids()),
+                    "message": "되돌릴 항목을 고르지 않았습니다."}
+        restored = main.remove_excluded_campaign_ids(ids)
+        count = len(main.load_excluded_campaign_ids())
+    return {"ok": True, "restored": restored, "count": count,
+            "message": f"{restored}건을 제외 목록에서 되돌렸습니다. [후보 목록 불러오기]를 다시 누르면 목록에 나옵니다."}
+
+
+def clear_excluded() -> dict:
+    with main._LOCAL_STATE_LOCK:
+        count = len(main.load_excluded_campaign_ids())
+        if not count:
+            return {"ok": True, "cleared": 0, "count": 0, "backup": None,
+                    "message": "제외 목록이 이미 비어 있습니다."}
+        cleared = main.clear_excluded_campaign_ids()
+    if not cleared:
+        return {"ok": False, "cleared": 0, "count": count, "backup": None,
+                "message": "제외 목록을 비우지 못했습니다."}
+    backup = Path(main.EXCLUDED_FILE).name + ".bak"
+    return {"ok": True, "cleared": cleared, "count": 0, "backup": backup,
+            "message": f"제외 목록 {cleared}건을 모두 비웠습니다(백업: {backup})"}
 
 
 # ---------------------------------------------------------------------------
@@ -1700,8 +1752,9 @@ def _payload_accounts(payload: dict) -> tuple:
     eligible = _eligible_accounts(read_accounts().get("accounts") or [])
     wanted = payload.get("accounts")
     if isinstance(wanted, list):
-        picked = {normalize_login_id(item).casefold() for item in wanted if isinstance(item, str)}
-        return [account for account in eligible if account.casefold() in picked], eligible
+        canonical = {normalize_login_id(account).casefold(): account for account in eligible}
+        picked = dict.fromkeys(normalize_login_id(item).casefold() for item in wanted if isinstance(item, str))
+        return [canonical[key] for key in picked if key in canonical], eligible
     return main.selected_batch_accounts(eligible), eligible
 
 
@@ -2036,7 +2089,7 @@ def start_login(login_id: str = "") -> dict:
 def winners_overview() -> dict:
     """조종판에서 사용할 당첨 기록과 계정별 건수를 반환한다."""
     path = Path(main.WINNER_STATE_FILE)
-    result = {"ok": True, "count": 0, "accounts": [], "items": [],
+    result = {"ok": True, "count": 0, "review_done_count": 0, "accounts": [], "items": [],
               "path": str(path), "mtime": "", "note": ""}
     try:
         with path.open(encoding="utf-8") as src:
@@ -2059,6 +2112,8 @@ def winners_overview() -> dict:
         item = {key: str(row.get(key) or "") for key in fields}
         item["history_id"] = history_id
         item["checked_at"] = item["checked_at"] or item["first_seen"]
+        item["review_done"] = bool(row.get("review_done"))
+        item["review_done_at"] = str(row.get("review_done_at") or "")
         items.append(item)
 
     def checked_time(item):
@@ -2071,7 +2126,7 @@ def winners_overview() -> dict:
     items.sort(key=checked_time, reverse=True)
     items.sort(key=lambda item: (not item["account"], item["account"]))
     counts = Counter(item["account"] for item in items)
-    result.update(count=len(items), items=items,
+    result.update(count=len(items), review_done_count=sum(item["review_done"] for item in items), items=items,
                   accounts=[{"name": name, "count": count} for name, count in counts.most_common()])
     return result
 
@@ -2123,6 +2178,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(login_branch((query.get("id") or [""])[0]))
         elif path == "/api/winners":
             self._json(winners_overview())
+        elif path == "/api/excluded":
+            self._json(excluded_overview())
         elif path == "/api/log":
             q = urllib.parse.parse_qs(parsed.query)
             try:
@@ -2175,7 +2232,14 @@ class Handler(BaseHTTPRequestHandler):
                                include_unknown=bool(payload.get("include_unknown")),
                                notion_all=bool(payload.get("notion_all"))))
         elif path == "/api/preview-delete":
-            self._json(preview_delete(payload.get("campaign_ids") or []))
+            self._json(preview_delete(payload.get("campaign_ids") or [], details=payload.get("items")))
+        elif path == "/api/excluded-restore":
+            self._json(restore_excluded(payload.get("campaign_ids")))
+        elif path == "/api/excluded-clear":
+            self._json(clear_excluded())
+        elif path == "/api/winner-review":
+            result = main.set_winner_review(payload.get("history_id") or "", payload.get("done"))
+            self._json({**winners_overview(), **result} if result["ok"] else result)
         elif path == "/api/start":
             self._json(start_job(payload))
         elif path == "/api/batch-start":
@@ -2409,6 +2473,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .acct-row .who{word-break:break-all;font-size:14px}
   .acct-row .acct-actions{display:flex;gap:6px;flex:0 0 auto}
   .acct-row .btn{padding:6px 10px;font-size:13px}
+  .acct-row .ord{flex:0 0 auto;min-width:20px;height:20px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-size:11.5px;font-weight:700;line-height:20px;text-align:center;font-variant-numeric:tabular-nums}
   /* 계정별 참여율 — 퍼센트만 한눈에 보는 작은 칩 그리드 */
   .rate-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
   .rate-chip{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;
@@ -2633,13 +2698,14 @@ PAGE_HTML = r"""<!DOCTYPE html>
         <label class="field">계정
           <select id="winAccount"><option value="">전체 계정</option></select>
         </label>
+        <label class="check"><input type="checkbox" id="winReviewOnly"> 후기 미작성만</label>
         <button class="btn" id="btnReloadWinners" type="button">↻ 당첨 기록 새로고침</button>
         <span class="muted" id="winUpdated"></span>
       </div>
       <div class="summary" id="winSummary" style="display:none"></div>
       <div class="tbl-wrap empty" id="winTblWrap">
         <table>
-          <thead><tr><th>계정</th><th>상품명</th><th>브랜드</th><th class="num">배송예정</th><th class="num">후기마감</th><th>확인시각</th></tr></thead>
+          <thead><tr><th>계정</th><th>상품명</th><th>브랜드</th><th class="num">배송예정</th><th class="num">후기마감</th><th>확인시각</th><th>후기 작성</th></tr></thead>
           <tbody id="winTblBody"></tbody>
         </table>
       </div>
@@ -2653,10 +2719,12 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <button class="btn primary" id="btnPreview">후보 목록 불러오기</button>
       <span class="muted" id="previewState">아직 불러오지 않았습니다.</span>
     </div>
+    <p class="hint" id="pvRestoreNote" aria-live="polite" hidden></p>
     <div class="summary" id="previewSummary" style="display:none"></div>
-    <div class="row" id="pvBar" style="display:none;margin-top:10px">
+    <div class="row" id="pvBar" style="margin-top:10px">
       <button class="btn" id="btnPvDelete" disabled>🗑️ 선택한 0건 삭제</button>
-      <button class="btn" id="btnPvClear">선택 해제</button>
+      <button class="btn" id="btnPvClear" disabled>선택 해제</button>
+      <button class="btn" id="btnPvExcluded" type="button">↩ 제외 목록 (0)</button>
       <span class="muted" id="pvNote" aria-live="polite"></span>
     </div>
     <div class="pv-grid" id="pvGrid"></div>
@@ -2664,6 +2732,21 @@ PAGE_HTML = r"""<!DOCTYPE html>
   </section>
 
   <footer>이 화면은 이 PC 안에서만 열립니다 · 외부 전송 없음 · <span id="foot">표준 라이브러리만 사용</span></footer>
+</div>
+
+<div class="modal-back" id="excludedModal" role="dialog" aria-modal="true" aria-labelledby="excludedModalTitle">
+  <div class="modal">
+    <h3 id="excludedModalTitle">↩ 미리보기에서 뺀 상품 되돌리기</h3>
+    <p class="hint" style="margin-top:0">[🗑️ 선택한 N건 삭제]로 뺀 상품입니다. [복원]을 누르면 제외 목록에서 빠지고, 다음 [후보 목록 불러오기]부터 다시 나옵니다. 노션에서 archived 처리된 행은 자동으로 되살리지 않습니다(다시 신청하면 새 행이 만들어집니다).</p>
+    <p class="hint" id="excludedNote" aria-live="polite"></p>
+    <div class="modal-list" id="excludedList"></div>
+    <div class="banner" id="excludedBanner" aria-live="polite"></div>
+    <div class="modal-foot">
+      <button class="btn" id="btnExcludedRestoreAll" type="button" disabled>전체 복원</button>
+      <button class="btn danger" id="btnExcludedClear" type="button" disabled>목록 비우기(초기화)</button>
+      <button class="btn" id="btnExcludedClose" type="button">닫기</button>
+    </div>
+  </div>
 </div>
 
 <!-- 로그인 아이디 선택 팝업: 고급의 [카카오 로그인 창 열기]를 누르면 저장된 아이디를 여기서 고른다 -->
@@ -2764,12 +2847,14 @@ PAGE_HTML = r"""<!DOCTYPE html>
   <div class="modal wide">
     <h3 id="batchModalTitle">▶ 자동로그인 모두 참여 — 이번에 참여할 아이디</h3>
     <p class="hint" style="margin-top:0">이 PC에 비밀번호가 저장된 아이디만 고를 수 있습니다. <b>체크한 아이디만</b> 이번 실행에 참여합니다.</p>
+    <p class="hint">체크한 순서대로 번호(1, 2, 3…)가 붙고, 그 순서대로 실행합니다. 순서를 바꾸려면 체크를 풀었다가 다시 체크하세요.</p>
     <div class="row">
       <button class="btn" id="batchPickAll" type="button">전체 선택</button>
       <button class="btn" id="batchPickNone" type="button">전체 해제</button>
       <span id="batchPickCount" class="muted"></span>
     </div>
     <div class="modal-list" id="batchAcctList"></div>
+    <p class="hint" id="batchOrderNote"></p>
     <p class="hint" id="batchStepsNote"></p>
     <div class="row">
       <label class="field">계정 간 대기
@@ -3603,6 +3688,7 @@ async function loadPreview(){
     previewItems = r.items || [];
     previewTotal = r.total || 0;
     previewSummaryText = r.summary || "";
+    $("pvRestoreNote").hidden = true;
     pvPicked.clear();
     pvShowHeader();
     pvRender();
@@ -3642,7 +3728,6 @@ function pvRender(){
     im.addEventListener("error", drop);
     if(im.complete && im.naturalWidth === 0) drop();
   });
-  $("pvBar").style.display = previewItems.length ? "flex" : "none";
   const empty = $("pvEmpty");
   empty.style.display = (!previewItems.length && previewSummaryText) ? "block" : "none";
   pvUpdateBar();
@@ -3651,7 +3736,8 @@ function pvUpdateBar(){
   const n = pvPicked.size;
   $("btnPvDelete").textContent = `🗑️ 선택한 ${n}건 삭제`;
   $("btnPvDelete").disabled = n === 0;
-  $("pvNote").textContent = n === 0 ? "카드를 눌러 빼고 싶은 상품만 체크하세요." : `${n}건 선택됨`;
+  $("btnPvClear").disabled = n === 0;
+  $("pvNote").textContent = n ? `${n}건 선택됨` : (previewItems.length ? "카드를 눌러 빼고 싶은 상품만 체크하세요." : "");
 }
 async function pvDelete(){
   const n = pvPicked.size;
@@ -3660,7 +3746,10 @@ async function pvDelete(){
   busy = true;
   $("btnPvDelete").disabled = true;
   try{
-    const r = await api("/api/preview-delete", { campaign_ids: Array.from(pvPicked) });
+    const r = await api("/api/preview-delete", {
+      campaign_ids: Array.from(pvPicked),
+      items: Array.from(pvPicked).map(cid => ({campaignId: cid, title: (previewItems.find(it => it.campaignId === cid) || {}).title || ""}))
+    });
     if(!r.ok){ banner($("runBanner"), r.message || r.error || "삭제 실패", "err"); return; }
     banner($("runBanner"), "");
     const victim = new Set(r.campaign_ids || Array.from(pvPicked));
@@ -3673,6 +3762,7 @@ async function pvDelete(){
     pvShowHeader();
     pvRender();
     $("pvNote").textContent = r.message || "";
+    refreshExcludedCount();
   } catch(e){
     banner($("runBanner"), "삭제 중 오류가 났습니다.", "err");
   } finally {
@@ -3690,6 +3780,91 @@ $("pvGrid").addEventListener("click", (e) => {
 });
 $("btnPvDelete").onclick = pvDelete;
 $("btnPvClear").onclick = () => { pvPicked.clear(); pvRender(); };
+
+/* ── 미리보기 제외 목록 ──────────────────────────────── */
+let excludedData = null;
+let excludedBusy = false;
+
+async function refreshExcludedCount(){
+  try{
+    const r = await api("/api/excluded");
+    if(r.ok) $("btnPvExcluded").textContent = `↩ 제외 목록 (${r.count})`;
+  }catch(e){ /* 다음 조회에서 다시 갱신한다. */ }
+}
+
+function openExcluded(){
+  $("excludedModal").style.display = "flex";
+  if(excludedBusy) return;
+  banner($("excludedBanner"), "");
+  loadExcluded();
+}
+
+async function loadExcluded(){
+  const list = $("excludedList");
+  excludedData = null;
+  $("btnExcludedRestoreAll").disabled = true;
+  $("btnExcludedClear").disabled = true;
+  $("excludedNote").textContent = "";
+  list.innerHTML = '<p class="hint">불러오는 중…</p>';
+  try{
+    const r = await api("/api/excluded");
+    if(!r.ok) throw new Error(r.error || "제외 목록을 불러오지 못했습니다.");
+    excludedData = r;
+    $("excludedNote").textContent = `제외 목록 ${r.count}건`;
+    list.innerHTML = r.count ? r.items.map(item => `<div class="acct-row">
+      <div class="who"><b>${esc(item.title || "(상품명 없음)")}</b>
+        <br><small class="muted">${esc(item.campaignId)} · ${esc(item.excluded_at || "제외 시각 없음")}</small></div>
+      <button class="btn" type="button" data-restore="${esc(item.campaignId)}">복원</button>
+    </div>`).join("") : `<p class="hint">${esc(r.note || "제외 목록이 이미 비어 있습니다.")}</p>`;
+    $("btnExcludedRestoreAll").disabled = r.count === 0;
+    $("btnExcludedClear").disabled = r.count === 0;
+  }catch(e){
+    list.innerHTML = '<p class="hint">제외 목록을 불러오지 못했습니다.</p>';
+  }
+}
+
+async function updateExcluded(path, payload){
+  if(excludedBusy) return;
+  excludedBusy = true;
+  try{
+    const r = await api(path, payload);
+    if(!r.ok){
+      banner($("excludedBanner"), r.message || r.error, "err");
+      return;
+    }
+    await loadExcluded();
+    refreshExcludedCount();
+    banner($("excludedBanner"), r.message, "info");
+    if(previewSummaryText && (r.restored || r.cleared)){
+      $("pvRestoreNote").textContent = "[후보 목록 불러오기]를 다시 누르면 목록에 나옵니다.";
+      $("pvRestoreNote").hidden = false;
+    }
+  }catch(e){
+    banner($("excludedBanner"), "제외 목록을 변경하지 못했습니다.", "err");
+  }finally{
+    excludedBusy = false;
+  }
+}
+
+function restoreExcluded(ids){
+  return updateExcluded("/api/excluded-restore", {campaign_ids: ids});
+}
+
+function clearExcluded(){
+  if(excludedBusy || !confirm("제외 목록을 모두 비울까요? 비우기 전 목록은 백업됩니다.")) return;
+  return updateExcluded("/api/excluded-clear", {});
+}
+
+$("btnPvExcluded").onclick = openExcluded;
+$("btnExcludedRestoreAll").onclick = () => {
+  if(excludedData) restoreExcluded(excludedData.items.map(item => item.campaignId));
+};
+$("btnExcludedClear").onclick = clearExcluded;
+$("btnExcludedClose").onclick = () => { $("excludedModal").style.display = "none"; };
+$("excludedList").addEventListener("click", e => {
+  const button = e.target.closest("[data-restore]");
+  if(button) restoreExcluded([button.dataset.restore]);
+});
 
 /* ── 실행 ───────────────────────────────────────────── */
 async function startRun(){
@@ -3765,6 +3940,7 @@ async function refreshLog(){
 
 /* ── 당첨 기록 ───────────────────────────────────── */
 let winData = null;
+let winReviewSaving = false;
 const winDateFormat = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", hourCycle: "h23"
@@ -3783,9 +3959,11 @@ function winDate(value, withTime = false){
 }
 
 async function refreshWinners(){
+  if(winReviewSaving) return;
+  const previous = winData;
   try {
     const data = await api("/api/winners");
-    if(data.ok){
+    if(data.ok && !winReviewSaving && winData === previous){
       winData = data;
       renderWinners();
     }
@@ -3794,7 +3972,7 @@ async function refreshWinners(){
 
 function renderWinners(){
   if(!winData) return;
-  const {accounts, items, count, note, mtime} = winData;
+  const {accounts, items, count, note, mtime, review_done_count} = winData;
   const select = $("winAccount");
   const previous = select.selectedIndex > 0 ? select.value : null;
   const unknown = "(계정 미확인)";
@@ -3802,7 +3980,8 @@ function renderWinners(){
     new Option((name || unknown) + " (" + count + ")", name)));
   select.selectedIndex = accounts.findIndex(({name}) => name === previous) + 1;
   const filtered = select.selectedIndex > 0;
-  const rows = filtered ? items.filter(item => item.account === select.value) : items;
+  const reviewOnly = $("winReviewOnly").checked;
+  const rows = items.filter(item => (!filtered || item.account === select.value) && (!reviewOnly || !item.review_done));
 
   $("winNote").textContent = note || "";
   $("winCount").textContent = "(" + (count || 0) + "건)";
@@ -3812,6 +3991,7 @@ function renderWinners(){
   summary.textContent = count
     ? "당첨 기록 " + count + "건 · 계정 " + accounts.length + "개"
       + (filtered ? " · '" + (select.value || unknown) + "' " + rows.length + "건" : "")
+      + " · 후기 작성 " + review_done_count + "/" + count + "건"
     : "아직 당첨 기록이 없습니다 — ③ 당첨 확인을 실행해 보세요.";
   $("winTblWrap").classList.toggle("empty", rows.length === 0);
   $("winTblBody").innerHTML = rows.map(item => {
@@ -3825,9 +4005,29 @@ function renderWinners(){
       + '</td><td class="num">' + esc(winDate(item.due))
       + '</td><td>' + esc(winDate(item.checked_at, true))
       + (link ? ' <small>' + link + ' title="신청 상세 열기">↗</a></small>' : "")
-      + '</td></tr>';
+      + `</td><td><label class="check"><input type="checkbox" data-review="${esc(item.history_id)}" ${item.review_done ? "checked" : ""} ${winReviewSaving ? "disabled" : ""} title="후기를 작성했으면 체크"></label></td></tr>`;
   }).join("");
 }
+
+$("winTblBody").addEventListener("change", async e => {
+  const history_id = e.target.dataset.review;
+  if(history_id == null || winReviewSaving) return;
+  const done = e.target.checked;
+  winReviewSaving = true;
+  $("winTblBody").querySelectorAll("[data-review]").forEach(input => { input.disabled = true; });
+  let error = "";
+  try{
+    const r = await api("/api/winner-review", {history_id, done});
+    if(r.ok) winData = r;
+    else error = r.error || "당첨 기록을 저장하지 못했습니다.";
+  }catch(e){
+    error = "당첨 기록을 저장하지 못했습니다.";
+  }finally{
+    winReviewSaving = false;
+    renderWinners();
+    if(error) $("winNote").textContent = error;
+  }
+});
 
 /* 당첨 기록 — 기본은 접힘, 누르면 펼침(새로고침해도 기억) */
 function setWinOpen(open){
@@ -3885,7 +4085,9 @@ function renderBatch(b){
     + '<td class="muted">' + esc(r.error || (r.stopped ? "중단됨" : "")) + '</td></tr>').join("");
 }
 
-let gapLoaded = false, gapWrites = Promise.resolve(), batchPlan = null, batchPicked = new Set();
+let gapLoaded = false, gapWrites = Promise.resolve(), batchPlan = null;
+/* Set의 삽입 순서가 클릭 순서다. 체크를 풀고 다시 체크하면 맨 뒤에 들어간다. */
+let batchPicked = new Set();
 
 function gapInput(){
   const value = $("modalGap");
@@ -3911,20 +4113,27 @@ function batchPickable(){
 function renderBatchPick(){
   const list = $("batchAcctList");
   const pool = batchPickable();
-  const known = new Set(pool.map(a => a.account));
-  batchPicked = new Set(Array.from(batchPicked).filter(account => known.has(account)));
+  const known = new Map(pool.map(a => [a.account, a]));
+  const ordered = Array.from(batchPicked).filter(account => known.has(account));
+  batchPicked = new Set(ordered);
+  const positions = new Map(ordered.map((account, index) => [account, index + 1]));
   list.innerHTML = pool.length ? pool.map(a => {
     const id = esc(a.account);
     const counts = acctStats.get(a.column);
     const rate = a.column && counts?.pct != null ? `${Number(counts.pct)}%` : "–";
     const title = counts ? `체크 ${Number(counts.checked)} / 대상 ${Number(counts.total)}행` : "참여율 미집계";
+    const order = positions.get(a.account);
     return `<div class="acct-row">
       <label class="check"><input type="checkbox" data-pick="${id}" ${batchPicked.has(a.account) ? "checked" : ""}>참여</label>
+      ${order ? `<span class="ord">${order}</span>` : ""}
       <span class="who">${a.label ? `<b>${esc(a.label)}</b> · ` : ""}${id}</span>
       <span class="rate-chip ${rateClass(counts?.pct)}" title="${title}">${rate}</span>
     </div>`;
   }).join("") : `<p class="hint">이 PC에 비밀번호가 저장된 아이디가 없습니다. [🗂 아이디 · 비밀번호 관리]에서 비밀번호를 저장해 주세요.</p>`;
   $("batchPickCount").textContent = `선택 ${batchPicked.size}개 / ${pool.length}개`;
+  $("batchOrderNote").textContent = ordered.length
+    ? "실행 순서: " + ordered.map((account, index) => `${index + 1}\u0029 ${known.get(account).label || account}`).join(" · ")
+    : "아직 고른 계정이 없습니다.";
   updateBatchEstimate();
 }
 
@@ -4196,7 +4405,7 @@ $("btnBatchCancel").onclick = closeBatch;
   });
 });
 $("batchPickAll").onclick = () => {
-  batchPicked = new Set(batchPickable().map(a => a.account));
+  batchPickable().forEach(a => batchPicked.add(a.account));
   renderBatchPick();
 };
 $("batchPickNone").onclick = () => {
@@ -4207,8 +4416,8 @@ $("batchAcctList").addEventListener("change", e => {
   const id = e.target?.dataset?.pick;
   if(id == null) return;
   if(e.target.checked) batchPicked.add(id); else batchPicked.delete(id);
-  $("batchPickCount").textContent = `선택 ${batchPicked.size}개 / ${batchPickable().length}개`;
-  updateBatchEstimate();
+  renderBatchPick();
+  Array.from($("batchAcctList").querySelectorAll("[data-pick]")).find(input => input.dataset.pick === id)?.focus();
 });
 $("btnLoginWindow").onclick = openLoginWindow;
 $("btnAutoClose").onclick = closeAutoModal;
@@ -4390,7 +4599,9 @@ refreshLog();
 refreshWish();
 $("btnReloadWinners").onclick = refreshWinners;
 $("winAccount").onchange = renderWinners;
+$("winReviewOnly").onchange = renderWinners;
 refreshWinners();
+refreshExcludedCount();
 setInterval(refreshStatus, 5000);
 setInterval(updateBatchCountdown, 1000);
 setInterval(refreshLog, 1200);

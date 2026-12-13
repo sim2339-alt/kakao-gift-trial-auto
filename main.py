@@ -52,7 +52,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # 0. 상수 (2026-11-20 실측 기준)
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.6.1"
+APP_VERSION = "3.6.2"
 # 실행 로그 맨 위에 찍는 판(버전·커밋) — 사용자가 구버전으로 실행 중인지 바로 알 수 있게 한다.
 # ZIP 배포본에는 .git 이 없으므로 그때는 '커밋 확인 불가 · ZIP 배포본' 으로 표시한다.
 BUILD_COMMIT_ENV = "KGT_COMMIT"
@@ -1099,35 +1099,92 @@ def notion_record(cfg: dict, item: dict, transport=None, now: datetime | None = 
         return {"status": "failed", "detail": f"{type(exc).__name__}: {str(exc)[:80]}"}
 
 
+def _read_excluded_state(path: Path) -> tuple[set, dict]:
+    """이전 리스트 형식과 상품 정보가 포함된 형식을 함께 읽는다."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    ids = data.get("campaign_ids") if isinstance(data, dict) else data
+    if not isinstance(ids, list):
+        raise ValueError("제외 목록 형식이 올바르지 않습니다.")
+    details = data.get("details") if isinstance(data, dict) else None
+    return ({str(x).strip() for x in ids if isinstance(x, (str, int)) and str(x).strip()},
+            details if isinstance(details, dict) else {})
+
+
 def load_excluded_campaign_ids(path: str | None = None) -> set:
     """미리보기에서 사용자가 뺀 campaignId 집합. 파일 없음·깨짐이면 빈 set."""
     try:
-        data = json.loads(Path(path or EXCLUDED_FILE).read_text(encoding="utf-8"))
-    except Exception:
+        return _read_excluded_state(Path(path or EXCLUDED_FILE))[0]
+    except (OSError, ValueError):
         return set()
-    if isinstance(data, dict):
-        data = data.get("campaign_ids")
-    if not isinstance(data, list):
-        return set()
-    return {str(x).strip() for x in data if isinstance(x, (str, int)) and str(x).strip()}
 
 
-def add_excluded_campaign_ids(ids, path: str | None = None) -> int:
+def load_excluded_details(path: str | None = None) -> dict:
+    """제외한 상품의 이름과 제외 시각을 읽는다. 파일 없음·깨짐이면 빈 dict."""
+    try:
+        return _read_excluded_state(Path(path or EXCLUDED_FILE))[1]
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_excluded_state(path: Path, ids: set, details: dict) -> None:
+    _write_local_state(path, {"campaign_ids": sorted(ids),
+                              "details": {cid: row for cid, row in details.items()
+                                          if cid in ids and isinstance(row, dict)}})
+
+
+def add_excluded_campaign_ids(ids, path: str | None = None, details=None) -> int:
     """제외 목록에 합집합으로 추가하고 새로 늘어난 개수를 돌려준다(실패 시 0)."""
     new = {str(x).strip() for x in (ids or []) if x is not None and str(x).strip()}
     if not new:
         return 0
+    if isinstance(details, list):
+        details = {str(row.get("campaignId")).strip(): row.get("title")
+                   for row in details if isinstance(row, dict) and row.get("campaignId") is not None}
+    titles = {str(cid).strip(): str(title or "") for cid, title in details.items()} if isinstance(details, dict) else {}
+    target = Path(path or EXCLUDED_FILE)
     try:
-        target = Path(path or EXCLUDED_FILE)
-        current = load_excluded_campaign_ids(str(target))
-        added = len(new - current)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps({"campaign_ids": sorted(current | new)}, ensure_ascii=False, indent=2),
-                          encoding="utf-8")
-        return added
-    except Exception as exc:
+        with _LOCAL_STATE_LOCK:
+            try:
+                current, saved = _read_excluded_state(target)
+            except (FileNotFoundError, ValueError):
+                current, saved = set(), {}
+            excluded_at = datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds")
+            for cid in sorted(new):
+                old = saved.get(cid)
+                old = old if cid in current and isinstance(old, dict) else {}
+                saved[cid] = {"title": old.get("title") or titles.get(cid, ""),
+                              "excluded_at": old.get("excluded_at") or excluded_at}
+            _save_excluded_state(target, current | new, saved)
+            return len(new - current)
+    except (OSError, ValueError) as exc:
         print(f"[경고] 제외 목록 저장 실패({type(exc).__name__}: {str(exc)[:80]})")
         return 0
+
+
+def remove_excluded_campaign_ids(ids, path: str | None = None) -> int:
+    """주어진 상품을 제외 목록에서 빼고 실제로 빠진 개수를 돌려준다."""
+    wanted = {str(x).strip() for x in (ids or []) if x is not None and str(x).strip()}
+    target = Path(path or EXCLUDED_FILE)
+    with _LOCAL_STATE_LOCK:
+        try:
+            current, details = _read_excluded_state(target)
+            _save_excluded_state(target, current - wanted, details)
+        except (OSError, ValueError):
+            return 0
+        return len(current & wanted)
+
+
+def clear_excluded_campaign_ids(path: str | None = None) -> int:
+    """제외 목록을 백업한 뒤 비우고 이전 개수를 돌려준다."""
+    target = Path(path or EXCLUDED_FILE)
+    with _LOCAL_STATE_LOCK:
+        try:
+            count = len(load_excluded_campaign_ids(str(target)))
+            shutil.copyfile(target, target.with_name(target.name + ".bak"))
+            _save_excluded_state(target, set(), {})
+        except (OSError, ValueError):
+            return 0
+        return count
 
 
 def archive_notion_rows_by_campaign_ids(cfg: dict, campaign_ids, transport=None) -> dict:
@@ -4282,6 +4339,27 @@ def classify_apply_status(row: dict) -> tuple[str, str]:
     return "closed", "진행 종료"
 
 
+_WINNER_STATE_LOCK = threading.Lock()
+
+
+def _load_winner_state(path: Path, *, warn: bool = False) -> dict:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        # 손상된 기록 파일 때문에 당첨 확인 전체를 막지 않는다.
+        if warn:
+            print("[경고] 당첨 기록 파일(kakao_winners.json)을 읽지 못해 새로 시작합니다.")
+        return {}
+    winners = state.get("winners") if isinstance(state, dict) else None
+    if not isinstance(winners, dict):
+        if warn:
+            print("[경고] 당첨 기록 파일(kakao_winners.json)의 winners 항목이 올바르지 않아 새로 시작합니다.")
+        return {}
+    return winners
+
+
 def _save_winner_state(path: Path, winners: dict):
     temp_path = None
     try:
@@ -4294,6 +4372,26 @@ def _save_winner_state(path: Path, winners: dict):
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+def set_winner_review(history_id, done, path: str | None = None) -> dict:
+    """당첨 기록 한 건에 후기 작성 여부를 저장한다."""
+    target = Path(path or WINNER_STATE_FILE)
+    history_id = str(history_id)
+    try:
+        with _WINNER_STATE_LOCK:
+            winners = _load_winner_state(target)
+            record = winners.get(history_id)
+            if not isinstance(record, dict):
+                return {"ok": False, "error": "당첨 기록에서 그 항목을 찾지 못했습니다."}
+            record["review_done"] = bool(done)
+            record["review_done_at"] = (datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds")
+                                        if done else "")
+            _save_winner_state(target, winners)
+    except OSError:
+        return {"ok": False, "error": "당첨 기록을 저장하지 못했습니다."}
+    return {"ok": True, "history_id": history_id, "review_done": record["review_done"],
+            "review_done_at": record["review_done_at"]}
 
 
 def winner_account_name(page=None) -> str:
@@ -4349,72 +4447,61 @@ def winner_check(page, *, summaries: list[str] | None = None) -> dict:
         print(f"[경고] 서버 당첨 {total}건과 목록에서 분류한 당첨 {counts['win']}건이 다릅니다.")
 
     state_path = Path(WINNER_STATE_FILE)
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        state = {"winners": {}}
-    except ValueError:
-        # 손상된 기록 파일 때문에 당첨 확인 전체를 막지 않는다 — 새 기록으로 다시 시작한다.
-        print("[경고] 당첨 기록 파일(kakao_winners.json)을 읽지 못해 새로 시작합니다.")
-        state = {"winners": {}}
-    winners = state.get("winners") if isinstance(state, dict) else None
-    if not isinstance(winners, dict):
-        print("[경고] 당첨 기록 파일(kakao_winners.json)의 winners 항목이 올바르지 않아 새로 시작합니다.")
-        winners = {}
-
-    now = datetime.now(timezone(timedelta(hours=9)))
-    checked_at = now.isoformat(timespec="seconds")
-    LOG_DIR.mkdir(exist_ok=True, parents=True)
-    path = LOG_DIR / f"winners_{now:%Y%m%d_%H%M%S}.csv"
-    messages, new_count = [], 0
-    with path.open("w", encoding="utf-8-sig", newline="") as out:
-        writer = csv.writer(out)
-        writer.writerow(("확인시각", "구분", "상품명", "브랜드", "applyHistoryId", "campaignId",
-                         "발표일", "배송예정", "후기마감", "링크", "새당첨"))
-        for row, kind, label in classified:
-            history_id = str(row.get("applyHistoryId") or "")
-            title = row.get("campaignTitle") or ""
-            brand_data = row.get("brand")
-            brand = (brand_data.get("name") or "") if isinstance(brand_data, dict) else ""
-            ship = row.get("shipPlanAt") or ""
-            due = row.get("reviewDueAt") or ""
-            campaign_id = row.get("campaignId") or ""
-            announce_at = row.get("announceAt") or ""
-            link = (BASE + "/giftbox/trial-campaign/applied/" + urllib.parse.quote(history_id, safe="")
-                    if history_id else "")
-            is_new = kind == "win" and bool(history_id) and history_id not in winners
-            if kind == "win" and history_id:
-                record = winners.get(history_id)
-                if not isinstance(record, dict):
-                    record = {}
-                fields = {
-                    "title": title, "brand": brand, "account": account,
-                    "campaign_id": campaign_id, "announce_at": announce_at,
-                    "ship": ship, "due": due, "link": link,
-                }
-                for key, value in fields.items():
-                    record[key] = value or record.get(key) or ""
-                record["first_seen"] = record.get("first_seen") or checked_at
-                record["checked_at"] = now.isoformat(timespec="microseconds")
-                winners[history_id] = record
-            if is_new:
-                new_count += 1
-                details = [f"배송 예정 {ship}" if ship else "", f"후기 마감 {due}" if due else "", link]
-                name = f"{title} ({brand})" if brand else title
-                messages.append(f"[당첨] ★ 새 당첨: {name} — " + " · ".join(filter(None, details)))
-            if kind == "win" and due:
-                try:
-                    deadline = datetime.fromisoformat(str(due).replace("Z", "+00:00"))
-                except ValueError:
-                    pass
-                else:
-                    if deadline.tzinfo is not None:
-                        deadline = deadline.astimezone(now.tzinfo)
-                    if 0 <= (deadline.date() - now.date()).days <= 3:
-                        messages.append(f"[당첨] ⏰ 후기 마감 임박: {title} · {due}" + (f" · {link}" if link else ""))
-            writer.writerow((checked_at, label, title, brand, history_id, campaign_id,
-                             announce_at, ship, due, link, "Y" if is_new else ""))
-    _save_winner_state(state_path, winners)
+    with _WINNER_STATE_LOCK:
+        winners = _load_winner_state(state_path, warn=True)
+        now = datetime.now(timezone(timedelta(hours=9)))
+        checked_at = now.isoformat(timespec="seconds")
+        LOG_DIR.mkdir(exist_ok=True, parents=True)
+        path = LOG_DIR / f"winners_{now:%Y%m%d_%H%M%S}.csv"
+        messages, new_count = [], 0
+        with path.open("w", encoding="utf-8-sig", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(("확인시각", "구분", "상품명", "브랜드", "applyHistoryId", "campaignId",
+                             "발표일", "배송예정", "후기마감", "링크", "새당첨"))
+            for row, kind, label in classified:
+                history_id = str(row.get("applyHistoryId") or "")
+                title = row.get("campaignTitle") or ""
+                brand_data = row.get("brand")
+                brand = (brand_data.get("name") or "") if isinstance(brand_data, dict) else ""
+                ship = row.get("shipPlanAt") or ""
+                due = row.get("reviewDueAt") or ""
+                campaign_id = row.get("campaignId") or ""
+                announce_at = row.get("announceAt") or ""
+                link = (BASE + "/giftbox/trial-campaign/applied/" + urllib.parse.quote(history_id, safe="")
+                        if history_id else "")
+                is_new = kind == "win" and bool(history_id) and history_id not in winners
+                if kind == "win" and history_id:
+                    record = winners.get(history_id)
+                    if not isinstance(record, dict):
+                        record = {}
+                    fields = {
+                        "title": title, "brand": brand, "account": account,
+                        "campaign_id": campaign_id, "announce_at": announce_at,
+                        "ship": ship, "due": due, "link": link,
+                    }
+                    for key, value in fields.items():
+                        record[key] = value or record.get(key) or ""
+                    record["first_seen"] = record.get("first_seen") or checked_at
+                    record["checked_at"] = now.isoformat(timespec="microseconds")
+                    winners[history_id] = record
+                if is_new:
+                    new_count += 1
+                    details = [f"배송 예정 {ship}" if ship else "", f"후기 마감 {due}" if due else "", link]
+                    name = f"{title} ({brand})" if brand else title
+                    messages.append(f"[당첨] ★ 새 당첨: {name} — " + " · ".join(filter(None, details)))
+                if kind == "win" and due:
+                    try:
+                        deadline = datetime.fromisoformat(str(due).replace("Z", "+00:00"))
+                    except ValueError:
+                        pass
+                    else:
+                        if deadline.tzinfo is not None:
+                            deadline = deadline.astimezone(now.tzinfo)
+                        if 0 <= (deadline.date() - now.date()).days <= 3:
+                            messages.append(f"[당첨] ⏰ 후기 마감 임박: {title} · {due}" + (f" · {link}" if link else ""))
+                writer.writerow((checked_at, label, title, brand, history_id, campaign_id,
+                                 announce_at, ship, due, link, "Y" if is_new else ""))
+        _save_winner_state(state_path, winners)
 
     summary = (f"[당첨] 신청 {len(rows)}건 · 당첨 {counts['win']}건(새 당첨 {new_count}건)"
                f" · 선정중 {counts['selecting']}건 · 응모 진행중 {counts['pending']}건"
